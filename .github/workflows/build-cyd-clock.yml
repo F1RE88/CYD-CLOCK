@@ -42,10 +42,11 @@ jobs:
             bodmer/TFT_eSPI@^2.5.43
             https://github.com/PaulStoffregen/XPT2046_Touchscreen.git
 
-          [env:cyd_ili9341]
+          [env:usbc_2port_ili9341_inv]
           build_flags =
             -D USER_SETUP_LOADED=1
             -D ILI9341_DRIVER=1
+            -D TFT_INVERSION_ON=1
             -D TFT_WIDTH=240
             -D TFT_HEIGHT=320
             -D TFT_MISO=12
@@ -68,14 +69,42 @@ jobs:
             -D SPI_FREQUENCY=27000000
             -D SPI_READ_FREQUENCY=20000000
 
-          [env:cyd_st7789]
+          [env:microusb_1port_ili9341]
+          build_flags =
+            -D USER_SETUP_LOADED=1
+            -D ILI9341_DRIVER=1
+            -D TFT_INVERSION_OFF=1
+            -D TFT_WIDTH=240
+            -D TFT_HEIGHT=320
+            -D TFT_MISO=12
+            -D TFT_MOSI=13
+            -D TFT_SCLK=14
+            -D TFT_CS=15
+            -D TFT_DC=2
+            -D TFT_RST=-1
+            -D TFT_BL=21
+            -D TFT_BACKLIGHT_ON=HIGH
+            -D USE_HSPI_PORT=1
+            -D LOAD_GLCD=1
+            -D LOAD_FONT2=1
+            -D LOAD_FONT4=1
+            -D LOAD_FONT6=1
+            -D LOAD_FONT7=1
+            -D LOAD_FONT8=1
+            -D LOAD_GFXFF=1
+            -D SMOOTH_FONT=1
+            -D SPI_FREQUENCY=27000000
+            -D SPI_READ_FREQUENCY=20000000
+
+          [env:usbc_2port_st7789_bgr]
           build_flags =
             -D USER_SETUP_LOADED=1
             -D ST7789_DRIVER=1
+            -D TFT_INVERSION_ON=1
+            -D TFT_RGB_ORDER=TFT_BGR
+            -D CGRAM_OFFSET=1
             -D TFT_WIDTH=240
             -D TFT_HEIGHT=320
-            -D TFT_INVERSION_ON=1
-            -D TFT_RGB_ORDER=TFT_RGB
             -D TFT_MISO=12
             -D TFT_MOSI=13
             -D TFT_SCLK=14
@@ -381,7 +410,6 @@ jobs:
             }
 
             if (currentTheme == 0) {
-              // Aurora Borealis
               spr.fillSprite(tft.color565(4, 10, 22));
               for (int x = 0; x < 320; x += 4) {
                 float w1 = sinf(x * 0.02f + t * 1.4f) * 28.0f + cosf(x * 0.01f - t * 0.9f) * 18.0f;
@@ -391,7 +419,6 @@ jobs:
                 spr.drawFastVLine(x + 2, yTop + 26, 35, tft.color565(99, 102, 241));
               }
             } else if (currentTheme == 1) {
-              // 3D Starfield Warp
               spr.fillSprite(tft.color565(3, 5, 12));
               for (int i = 0; i < 70; i++) {
                 int sx = 160 + (int)((stars[i].x / stars[i].z) * 140.0f);
@@ -404,7 +431,6 @@ jobs:
                 }
               }
             } else if (currentTheme == 2) {
-              // Matrix Code Rain
               spr.fillSprite(tft.color565(2, 10, 4));
               for (int c = 0; c < 40; c++) {
                 int x = c * 8 + 2;
@@ -420,7 +446,6 @@ jobs:
                 }
               }
             } else if (currentTheme == 3) {
-              // Synthwave 3D Horizon
               spr.fillSprite(tft.color565(18, 6, 36));
               spr.fillCircle(160, 105 - yOff, 44, tft.color565(249, 115, 22));
               spr.fillCircle(160, 105 - yOff, 34, tft.color565(236, 72, 153));
@@ -435,7 +460,6 @@ jobs:
                 spr.drawLine(160 + i * 16, 125 - yOff, 160 + i * 52, 240 - yOff, gridCol);
               }
             } else if (currentTheme == 4) {
-              // Lava Plasma
               spr.fillSprite(tft.color565(20, 4, 8));
               for (int y = yOff; y < yOff + 120; y += 8) {
                 for (int x = 0; x < 320; x += 8) {
@@ -447,7 +471,6 @@ jobs:
                 }
               }
             } else if (currentTheme == 5) {
-              // Ocean Waves
               spr.fillSprite(tft.color565(4, 18, 38));
               for (int layer = 0; layer < 4; layer++) {
                 uint16_t col = tft.color565(6, 65 + layer * 35, 120 + layer * 30);
@@ -458,13 +481,11 @@ jobs:
                 }
               }
             } else if (currentTheme == 6) {
-              // Fireflies Bokeh
               spr.fillSprite(tft.color565(6, 14, 18));
               for (int i = 0; i < 22; i++) {
                 spr.fillCircle((int)orbs[i].x, (int)orbs[i].y - yOff, orbs[i].r, orbs[i].color);
               }
             } else if (currentTheme == 7) {
-              // Cyberpunk Rain
               spr.fillSprite(tft.color565(8, 10, 24));
               int offset = (int)(t * 180.0f);
               for (int i = 0; i < 45; i++) {
@@ -474,14 +495,12 @@ jobs:
                 spr.drawLine(rx, ry, rx - 5, ry + 14, col);
               }
             } else if (currentTheme == 8) {
-              // Fire Embers
               spr.fillSprite(tft.color565(18, 5, 2));
               for (int i = 0; i < 35; i++) {
                 uint16_t col = (embers[i].y > 140) ? tft.color565(251, 191, 36) : tft.color565(239, 68, 68);
                 spr.fillCircle((int)embers[i].x, (int)embers[i].y - yOff, embers[i].size, col);
               }
             } else if (currentTheme == 9) {
-              // Spiral Galaxy
               spr.fillSprite(tft.color565(5, 4, 16));
               for (int i = 0; i < 90; i++) {
                 float angle = i * 0.22f + t * 0.9f;
@@ -494,7 +513,6 @@ jobs:
                 }
               }
             } else {
-              // Neon Pulse Waves
               spr.fillSprite(tft.color565(6, 8, 20));
               int baseR = ((int)(t * 32.0f)) % 35;
               for (int r = baseR; r < 190; r += 35) {
@@ -514,7 +532,7 @@ jobs:
             spr.setTextColor(tft.color565(224, 242, 254));
             spr.drawString(dateBuf, 160, 25 - yOff, 2);
 
-            // Center Clock / Greeting Card (Centered horizontally & vertically)
+            // Center Clock / Greeting Card
             spr.fillRoundRect(24, 58 - yOff, 272, 114, 16, tft.color565(8, 12, 24));
             spr.drawRoundRect(24, 58 - yOff, 272, 114, 16, tft.color565(51, 65, 85));
 
@@ -632,7 +650,6 @@ jobs:
             char dateBuf[32];
             snprintf(dateBuf, sizeof(dateBuf), "%s  %s %02d, %d", daysOfWeek[wday], monthsOfYear[mon], mday, year);
 
-            // Render top half (0..119) and bottom half (120..239) in true 16-bit color
             renderStrip(0, nowMs, t, dateBuf, hour24, minute, second);
             renderStrip(120, nowMs, t, dateBuf, hour24, minute, second);
           }
@@ -675,7 +692,6 @@ jobs:
           void setup() {
             Serial.begin(115200);
 
-            // Turn off onboard RGB LED (active LOW on CYD)
             pinMode(LED_RED_PIN, OUTPUT);
             pinMode(LED_GREEN_PIN, OUTPUT);
             pinMode(LED_BLUE_PIN, OUTPUT);
@@ -685,19 +701,16 @@ jobs:
 
             loadSettings();
 
-            // Backlight PWM setup
             ledcSetup(0, 5000, 8);
             ledcAttachPin(TFT_BL_PIN, 0);
             applyBrightness();
 
-            // Initialize Display & 16-bit Half-Screen Double-Buffer Sprite (before Wi-Fi)
             tft.init();
             tft.setRotation(1);
             tft.fillScreen(TFT_BLACK);
             spr.setColorDepth(16);
             spr.createSprite(320, 120);
 
-            // Initialize Separate VSPI Touchscreen
             touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
             ts.begin(touchSPI);
             ts.setRotation(1);
@@ -717,31 +730,41 @@ jobs:
           }
           EOF
 
-      - name: Compile both CYD display variants with PlatformIO
+      - name: Compile all 3 CYD display variants with PlatformIO
         run: |
-          pio run -e cyd_ili9341
-          pio run -e cyd_st7789
+          pio run -e usbc_2port_ili9341_inv
+          pio run -e microusb_1port_ili9341
+          pio run -e usbc_2port_st7789_bgr
 
       - name: Merge full 0x0 flashable binaries
         run: |
           mkdir -p release_bins
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-Clock-MicroUSB-ILI9341-0x0.bin \
+            -o release_bins/CYD-1-USBC-2Port-ILI9341-Inv-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
-            0x1000 .pio/build/cyd_ili9341/bootloader.bin \
-            0x8000 .pio/build/cyd_ili9341/partitions.bin \
-            0x10000 .pio/build/cyd_ili9341/firmware.bin
+            0x1000 .pio/build/usbc_2port_ili9341_inv/bootloader.bin \
+            0x8000 .pio/build/usbc_2port_ili9341_inv/partitions.bin \
+            0x10000 .pio/build/usbc_2port_ili9341_inv/firmware.bin
 
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-Clock-USBC-ST7789-0x0.bin \
+            -o release_bins/CYD-2-MicroUSB-1Port-ILI9341-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
-            0x1000 .pio/build/cyd_st7789/bootloader.bin \
-            0x8000 .pio/build/cyd_st7789/partitions.bin \
-            0x10000 .pio/build/cyd_st7789/firmware.bin
+            0x1000 .pio/build/microusb_1port_ili9341/bootloader.bin \
+            0x8000 .pio/build/microusb_1port_ili9341/partitions.bin \
+            0x10000 .pio/build/microusb_1port_ili9341/firmware.bin
+
+          python -m esptool --chip esp32 merge_bin \
+            -o release_bins/CYD-3-USBC-2Port-ST7789-BGR-0x0.bin \
+            --flash_mode dio \
+            --flash_freq 40m \
+            --flash_size 4MB \
+            0x1000 .pio/build/usbc_2port_st7789_bgr/bootloader.bin \
+            0x8000 .pio/build/usbc_2port_st7789_bgr/partitions.bin \
+            0x10000 .pio/build/usbc_2port_st7789_bgr/firmware.bin
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -756,5 +779,6 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: CYD Smart Clock Firmware v1.0.${{ github.run_number }}
           files: |
-            release_bins/CYD-Clock-MicroUSB-ILI9341-0x0.bin
-            release_bins/CYD-Clock-USBC-ST7789-0x0.bin
+            release_bins/CYD-1-USBC-2Port-ILI9341-Inv-0x0.bin
+            release_bins/CYD-2-MicroUSB-1Port-ILI9341-0x0.bin
+            release_bins/CYD-3-USBC-2Port-ST7789-BGR-0x0.bin
