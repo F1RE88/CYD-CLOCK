@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p src
           cat << 'EOF' > platformio.ini
-          [env]
+          [env:cyd_st7789_fixed]
           platform = espressif32@6.9.0
           board = esp32dev
           framework = arduino
@@ -41,66 +41,10 @@ jobs:
           lib_deps =
             bodmer/TFT_eSPI@^2.5.43
             https://github.com/PaulStoffregen/XPT2046_Touchscreen.git
-
-          [env:usbc_2port_ili9341_inv]
-          build_flags =
-            -D USER_SETUP_LOADED=1
-            -D ILI9341_DRIVER=1
-            -D TFT_INVERSION_ON=1
-            -D TFT_WIDTH=240
-            -D TFT_HEIGHT=320
-            -D TFT_MISO=12
-            -D TFT_MOSI=13
-            -D TFT_SCLK=14
-            -D TFT_CS=15
-            -D TFT_DC=2
-            -D TFT_RST=-1
-            -D TFT_BL=21
-            -D TFT_BACKLIGHT_ON=HIGH
-            -D USE_HSPI_PORT=1
-            -D LOAD_GLCD=1
-            -D LOAD_FONT2=1
-            -D LOAD_FONT4=1
-            -D LOAD_FONT6=1
-            -D LOAD_FONT7=1
-            -D LOAD_FONT8=1
-            -D LOAD_GFXFF=1
-            -D SMOOTH_FONT=1
-            -D SPI_FREQUENCY=27000000
-            -D SPI_READ_FREQUENCY=20000000
-
-          [env:microusb_1port_ili9341]
-          build_flags =
-            -D USER_SETUP_LOADED=1
-            -D ILI9341_DRIVER=1
-            -D TFT_INVERSION_OFF=1
-            -D TFT_WIDTH=240
-            -D TFT_HEIGHT=320
-            -D TFT_MISO=12
-            -D TFT_MOSI=13
-            -D TFT_SCLK=14
-            -D TFT_CS=15
-            -D TFT_DC=2
-            -D TFT_RST=-1
-            -D TFT_BL=21
-            -D TFT_BACKLIGHT_ON=HIGH
-            -D USE_HSPI_PORT=1
-            -D LOAD_GLCD=1
-            -D LOAD_FONT2=1
-            -D LOAD_FONT4=1
-            -D LOAD_FONT6=1
-            -D LOAD_FONT7=1
-            -D LOAD_FONT8=1
-            -D LOAD_GFXFF=1
-            -D SMOOTH_FONT=1
-            -D SPI_FREQUENCY=27000000
-            -D SPI_READ_FREQUENCY=20000000
-
-          [env:usbc_2port_st7789_bgr]
           build_flags =
             -D USER_SETUP_LOADED=1
             -D ST7789_DRIVER=1
-            -D TFT_INVERSION_ON=1
+            -D TFT_INVERSION_OFF=1
             -D TFT_RGB_ORDER=TFT_BGR
             -D CGRAM_OFFSET=1
             -D TFT_WIDTH=240
@@ -730,41 +674,21 @@ jobs:
           }
           EOF
 
-      - name: Compile all 3 CYD display variants with PlatformIO
+      - name: Compile ST7789 firmware with fixed colors
         run: |
-          pio run -e usbc_2port_ili9341_inv
-          pio run -e microusb_1port_ili9341
-          pio run -e usbc_2port_st7789_bgr
+          pio run -e cyd_st7789_fixed
 
-      - name: Merge full 0x0 flashable binaries
+      - name: Merge full 0x0 flashable binary
         run: |
           mkdir -p release_bins
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-1-USBC-2Port-ILI9341-Inv-0x0.bin \
+            -o release_bins/CYD-ST7789-FixedColors-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
-            0x1000 .pio/build/usbc_2port_ili9341_inv/bootloader.bin \
-            0x8000 .pio/build/usbc_2port_ili9341_inv/partitions.bin \
-            0x10000 .pio/build/usbc_2port_ili9341_inv/firmware.bin
-
-          python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-2-MicroUSB-1Port-ILI9341-0x0.bin \
-            --flash_mode dio \
-            --flash_freq 40m \
-            --flash_size 4MB \
-            0x1000 .pio/build/microusb_1port_ili9341/bootloader.bin \
-            0x8000 .pio/build/microusb_1port_ili9341/partitions.bin \
-            0x10000 .pio/build/microusb_1port_ili9341/firmware.bin
-
-          python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-3-USBC-2Port-ST7789-BGR-0x0.bin \
-            --flash_mode dio \
-            --flash_freq 40m \
-            --flash_size 4MB \
-            0x1000 .pio/build/usbc_2port_st7789_bgr/bootloader.bin \
-            0x8000 .pio/build/usbc_2port_st7789_bgr/partitions.bin \
-            0x10000 .pio/build/usbc_2port_st7789_bgr/firmware.bin
+            0x1000 .pio/build/cyd_st7789_fixed/bootloader.bin \
+            0x8000 .pio/build/cyd_st7789_fixed/partitions.bin \
+            0x10000 .pio/build/cyd_st7789_fixed/firmware.bin
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -779,6 +703,4 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: CYD Smart Clock Firmware v1.0.${{ github.run_number }}
           files: |
-            release_bins/CYD-1-USBC-2Port-ILI9341-Inv-0x0.bin
-            release_bins/CYD-2-MicroUSB-1Port-ILI9341-0x0.bin
-            release_bins/CYD-3-USBC-2Port-ST7789-BGR-0x0.bin
+            release_bins/CYD-ST7789-FixedColors-0x0.bin
