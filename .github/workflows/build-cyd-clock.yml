@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p src
           cat << 'EOF' > platformio.ini
-          [env:cyd_st7789_fixed]
+          [env:cyd_st7789_wifi_setup]
           platform = espressif32@6.9.0
           board = esp32dev
           framework = arduino
@@ -78,15 +78,12 @@ jobs:
           #include <TFT_eSPI.h>
           #include <XPT2046_Touchscreen.h>
           #include <WiFi.h>
+          #include <DNSServer.h>
           #include <HTTPClient.h>
           #include <WebServer.h>
           #include <Preferences.h>
           #include <time.h>
           #include <math.h>
-
-          // Optional: Put your 2.4GHz Wi-Fi here for instant zero-setup auto-connect right after flashing
-          #define DEFAULT_WIFI_SSID ""
-          #define DEFAULT_WIFI_PASS ""
 
           // CYD (ESP32-2432S028R) Touchscreen Pins (VSPI)
           #define XPT2046_IRQ 36
@@ -106,7 +103,16 @@ jobs:
           SPIClass touchSPI = SPIClass(VSPI);
           XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
           WebServer server(80);
+          DNSServer dnsServer;
           Preferences prefs;
+
+          enum AppMode {
+            MODE_CLOCK,
+            MODE_WIFI_LIST,
+            MODE_WIFI_PASS,
+            MODE_WIFI_CONNECTING
+          };
+          AppMode appMode = MODE_CLOCK;
 
           // Saved Settings
           int currentTheme = 0;
@@ -131,7 +137,7 @@ jobs:
             "Night OLED"
           };
 
-          // Automatic Wi-Fi & Timezone State
+          // Wi-Fi & Timezone State
           String wifiSSID = "";
           String wifiPass = "";
           int manualTzHours = 3;
@@ -139,8 +145,22 @@ jobs:
           bool autoTimezone = true;
           bool timeSynced = false;
           bool apActive = false;
+          bool firstSetupPending = false;
           unsigned long wifiAttemptStartMs = 0;
           unsigned long lastNetCheckMs = 0;
+          unsigned long lastResyncMs = 0;
+
+          // Wi-Fi Scanner & On-Screen Keyboard State
+          String scannedSSIDs[8];
+          int scannedRSSI[8];
+          bool scannedOpen[8];
+          int scannedCount = 0;
+          bool isScanning = false;
+          String selectedSSID = "";
+          String enteredPass = "";
+          int kbPage = 0; // 0 = lowercase, 1 = UPPERCASE, 2 = symbols
+          String connectStatusMsg = "";
+          bool connectFailed = false;
 
           // Startup 5-Second Typewriter State
           unsigned long bootStartMs = 0;
@@ -194,8 +214,8 @@ jobs:
             brightnessIndex = prefs.getInt("brt", 0) % 4;
             manualTzHours = prefs.getInt("tz", 3);
             autoTimezone = prefs.getBool("autotz", true);
-            wifiSSID = prefs.getString("ssid", DEFAULT_WIFI_SSID);
-            wifiPass = prefs.getString("pass", DEFAULT_WIFI_PASS);
+            wifiSSID = prefs.getString("ssid", "");
+            wifiPass = prefs.getString("pass", "");
             prefs.end();
             activeTzOffsetSec = manualTzHours * 3600L;
           }
@@ -267,6 +287,45 @@ jobs:
             }
           }
 
+          void startWifiScan() {
+            WiFi.scanDelete();
+            WiFi.scanNetworks(true);
+            isScanning = true;
+          }
+
+          void updateWifiScan() {
+            if (!isScanning) return;
+            int n = WiFi.scanComplete();
+            if (n >= 0) {
+              scannedCount = min(n, 8);
+              for (int i = 0; i < scannedCount; i++) {
+                scannedSSIDs[i] = WiFi.SSID(i);
+                scannedRSSI[i] = WiFi.RSSI(i);
+                scannedOpen[i] = (WiFi.encryptionType(i) == WIFI_AUTH_OPEN);
+              }
+              WiFi.scanDelete();
+              isScanning = false;
+            } else if (n == -2) {
+              isScanning = false;
+            }
+          }
+
+          void enableSetupHotspot() {
+            if (apActive) return;
+            WiFi.mode(WIFI_AP_STA);
+            WiFi.softAP("CYD-Smart-Clock");
+            dnsServer.start(53, "*", WiFi.softAPIP());
+            apActive = true;
+          }
+
+          void disableSetupHotspot() {
+            if (!apActive) return;
+            dnsServer.stop();
+            WiFi.softAPdisconnect(true);
+            WiFi.mode(WIFI_STA);
+            apActive = false;
+          }
+
           void detectTimezoneAndSyncNTP() {
             activeTzOffsetSec = manualTzHours * 3600L;
             if (autoTimezone && WiFi.status() == WL_CONNECTED) {
@@ -288,51 +347,76 @@ jobs:
                 http.end();
               }
             }
-            configTime(activeTzOffsetSec, 0, "pool.ntp.org", "time.nist.gov");
+            configTime(activeTzOffsetSec, 0, "pool.ntp.org", "time.nist.gov", "time.google.com");
             timeSynced = true;
+            lastResyncMs = millis();
           }
 
-          void startNetworkAsync() {
+          void beginConnectToWifi(const String& ssid, const String& pass) {
+            selectedSSID = ssid;
+            enteredPass = pass;
+            connectFailed = false;
+            connectStatusMsg = "Connecting to Wi-Fi...";
+            appMode = MODE_WIFI_CONNECTING;
+            WiFi.disconnect(false);
+            WiFi.begin(ssid.c_str(), pass.c_str());
+            wifiAttemptStartMs = millis();
+          }
+
+          void startNetworkOnBoot() {
             WiFi.persistent(false);
             WiFi.setAutoReconnect(true);
             if (wifiSSID.length() == 0) {
-              WiFi.mode(WIFI_AP);
-              WiFi.softAP("CYD-Smart-Clock");
-              apActive = true;
-              return;
+              firstSetupPending = true;
+              enableSetupHotspot();
+              startWifiScan();
+            } else {
+              firstSetupPending = false;
+              WiFi.mode(WIFI_STA);
+              WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+              wifiAttemptStartMs = millis();
             }
-            WiFi.mode(WIFI_STA);
-            WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
-            wifiAttemptStartMs = millis();
-            apActive = false;
-            timeSynced = false;
           }
 
           void handleNetwork() {
+            if (apActive) {
+              dnsServer.processNextRequest();
+            }
+            updateWifiScan();
+
             unsigned long now = millis();
+            if (appMode == MODE_WIFI_CONNECTING) {
+              if (WiFi.status() == WL_CONNECTED) {
+                wifiSSID = selectedSSID;
+                wifiPass = enteredPass;
+                firstSetupPending = false;
+                saveSettings();
+                disableSetupHotspot();
+                connectStatusMsg = "Connected! Syncing Time...";
+                detectTimezoneAndSyncNTP();
+                delay(700);
+                appMode = MODE_CLOCK;
+                return;
+              } else if (!connectFailed && (now - wifiAttemptStartMs > 12000UL)) {
+                connectFailed = true;
+                connectStatusMsg = "Connection failed. Check password.";
+              }
+            }
+
             if (now - lastNetCheckMs < 500) return;
             lastNetCheckMs = now;
 
             if (wifiSSID.length() == 0) return;
 
             if (WiFi.status() == WL_CONNECTED) {
-              if (apActive) {
-                WiFi.softAPdisconnect(true);
-                WiFi.mode(WIFI_STA);
-                apActive = false;
+              if (apActive && appMode == MODE_CLOCK) {
+                disableSetupHotspot();
               }
-              if (!timeSynced) {
+              if (!timeSynced || (now - lastResyncMs > 21600000UL)) {
                 detectTimezoneAndSyncNTP();
               }
             } else {
               timeSynced = false;
-              // If router isn't found within 12s, enable fallback setup AP while still retrying Wi-Fi
-              if (!apActive && (now - wifiAttemptStartMs > 12000UL)) {
-                WiFi.mode(WIFI_AP_STA);
-                WiFi.softAP("CYD-Smart-Clock");
-                WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
-                apActive = true;
-              }
             }
           }
 
@@ -347,13 +431,25 @@ jobs:
             html += "input,select,button{width:100%;padding:10px;margin-top:5px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;}";
             html += "button{background:#06b6d4;color:#042f2e;font-weight:bold;border:none;cursor:pointer;margin-top:14px;}";
             html += "</style></head><body>";
-            html += "<div class='card'><h2>CYD Smart Clock Control</h2>";
+            html += "<div class='card'><h2>CYD Smart Clock Wi-Fi Setup</h2>";
             if (WiFi.status() == WL_CONNECTED) {
               html += "<div class='status'>Connected to " + wifiSSID + " (IP: " + WiFi.localIP().toString() + ")</div>";
             } else {
-              html += "<div class='status' style='color:#fbbf24;'>Setup Mode (Connect Wi-Fi below for Auto Sync)</div>";
+              html += "<div class='status' style='color:#fbbf24;'>Pick your home 2.4GHz Wi-Fi below</div>";
             }
             html += "<form action='/save' method='POST'>";
+            if (scannedCount > 0) {
+              html += "<label>Detected Home Wi-Fi Networks</label><select onchange=\"document.getElementById('ssid').value=this.value\">";
+              html += "<option value=''>-- Choose a detected network --</option>";
+              for (int i = 0; i < scannedCount; i++) {
+                html += "<option value='" + scannedSSIDs[i] + "'>" + scannedSSIDs[i] + " (" + String(scannedRSSI[i]) + " dBm)</option>";
+              }
+              html += "</select>";
+            }
+            html += "<label>Home Wi-Fi Name (SSID)</label>";
+            html += "<input id='ssid' type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter 2.4GHz Wi-Fi name' required>";
+            html += "<label>Wi-Fi Password</label>";
+            html += "<input type='password' name='pass' value='" + wifiPass + "' placeholder='Enter Wi-Fi password'>";
             html += "<label>Background Video Scene</label><select name='theme'>";
             for (int i = 0; i < NUM_THEMES; i++) {
               html += "<option value='" + String(i) + "'";
@@ -364,23 +460,7 @@ jobs:
             html += "<label>Time Format</label><select name='is24'>";
             html += "<option value='0'" + String(!is24Hour ? " selected" : "") + ">12-Hour (AM/PM)</option>";
             html += "<option value='1'" + String(is24Hour ? " selected" : "") + ">24-Hour</option></select>";
-            html += "<label>Brightness</label><select name='brt'>";
-            for (int i = 0; i < 4; i++) {
-              html += "<option value='" + String(i) + "'";
-              if (i == brightnessIndex) html += " selected";
-              html += ">" + String(brightnessLabels[i]) + "</option>";
-            }
-            html += "</select>";
-            html += "<label>Timezone Mode</label><select name='autotz'>";
-            html += "<option value='1'" + String(autoTimezone ? " selected" : "") + ">Automatic (Detect by Location)</option>";
-            html += "<option value='0'" + String(!autoTimezone ? " selected" : "") + ">Manual UTC Offset</option></select>";
-            html += "<label>Manual UTC Offset (Fallback Hours)</label>";
-            html += "<input type='number' name='tz' min='-12' max='14' value='" + String(manualTzHours) + "'>";
-            html += "<label>2.4 GHz Wi-Fi Name (SSID)</label>";
-            html += "<input type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter 2.4GHz Wi-Fi name'>";
-            html += "<label>Wi-Fi Password</label>";
-            html += "<input type='password' name='pass' value='" + wifiPass + "' placeholder='Enter Wi-Fi password'>";
-            html += "<button type='submit'>Save & Auto-Sync</button></form></div></body></html>";
+            html += "<button type='submit'>Connect & Save Forever</button></form></div></body></html>";
             return html;
           }
 
@@ -388,26 +468,18 @@ jobs:
             server.on("/", HTTP_GET, []() {
               server.send(200, "text/html", buildWebPage());
             });
+            server.onNotFound([]() {
+              server.send(200, "text/html", buildWebPage());
+            });
             server.on("/save", HTTP_POST, []() {
               if (server.hasArg("theme")) currentTheme = server.arg("theme").toInt() % NUM_THEMES;
               if (server.hasArg("is24")) is24Hour = (server.arg("is24").toInt() == 1);
-              if (server.hasArg("brt")) {
-                brightnessIndex = server.arg("brt").toInt() % 4;
-                applyBrightness();
-              }
-              if (server.hasArg("autotz")) autoTimezone = (server.arg("autotz").toInt() == 1);
-              if (server.hasArg("tz")) manualTzHours = server.arg("tz").toInt();
-              String newSsid = server.hasArg("ssid") ? server.arg("ssid") : wifiSSID;
-              String newPass = server.hasArg("pass") ? server.arg("pass") : wifiPass;
-              bool wifiChanged = (newSsid != wifiSSID || newPass != wifiPass);
-              wifiSSID = newSsid;
-              wifiPass = newPass;
+              String newSsid = server.hasArg("ssid") ? server.arg("ssid") : "";
+              String newPass = server.hasArg("pass") ? server.arg("pass") : "";
               saveSettings();
-              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Settings Saved!</h2><p>Your CYD will now auto-connect and sync on every boot.</p><p><a href='/' style='color:#fff;'>Back</a></p></body></html>");
-              if (wifiChanged) {
-                startNetworkAsync();
-              } else if (WiFi.status() == WL_CONNECTED) {
-                detectTimezoneAndSyncNTP();
+              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Connecting & Saving...</h2><p>Look at your CYD screen. Once connected, it will save this Wi-Fi automatically and sync the date & time on every boot.</p></body></html>");
+              if (newSsid.length() > 0) {
+                beginConnectToWifi(newSsid, newPass);
               }
             });
             server.begin();
@@ -456,18 +528,47 @@ jobs:
                 }
               }
             } else if (currentTheme == 3) {
-              spr.fillSprite(tft.color565(18, 6, 36));
-              spr.fillCircle(160, 105 - yOff, 44, tft.color565(249, 115, 22));
-              spr.fillCircle(160, 105 - yOff, 34, tft.color565(236, 72, 153));
-              spr.fillRect(0, 125 - yOff, 320, 115, tft.color565(12, 4, 24));
+              // Synthwave 3D Horizon with prominent striped sun above the clock card
+              uint16_t skyCol = tft.color565(26, 7, 52);
+              spr.fillSprite(skyCol);
+
+              int horizonY = 72;
+              int sunCx = 160;
+              int sunCy = 70;
+
+              // Outer halo + glowing golden-to-pink retro sun
+              spr.fillCircle(sunCx, sunCy - yOff, 58, tft.color565(76, 18, 92));
+              spr.fillCircle(sunCx, sunCy - yOff, 52, tft.color565(251, 146, 60));
+              spr.fillCircle(sunCx, sunCy + 6 - yOff, 44, tft.color565(249, 115, 22));
+              spr.fillCircle(sunCx, sunCy + 14 - yOff, 36, tft.color565(236, 72, 153));
+
+              // Classic 80s horizontal scanline stripes cutting across the sun
+              spr.fillRect(95, 45 - yOff, 130, 2, skyCol);
+              spr.fillRect(95, 52 - yOff, 130, 3, skyCol);
+              spr.fillRect(95, 60 - yOff, 130, 3, skyCol);
+              spr.fillRect(95, 67 - yOff, 130, 4, skyCol);
+
+              // Flanking neon-edged mountain silhouettes along the horizon
+              uint16_t mtnFill = tft.color565(16, 5, 34);
+              uint16_t mtnEdge = tft.color565(192, 38, 211);
+              spr.fillTriangle(0, horizonY - yOff, 42, 46 - yOff, 92, horizonY - yOff, mtnFill);
+              spr.drawLine(0, horizonY - yOff, 42, 46 - yOff, mtnEdge);
+              spr.drawLine(42, 46 - yOff, 92, horizonY - yOff, mtnEdge);
+
+              spr.fillTriangle(228, horizonY - yOff, 278, 44 - yOff, 320, horizonY - yOff, mtnFill);
+              spr.drawLine(228, horizonY - yOff, 278, 44 - yOff, mtnEdge);
+              spr.drawLine(278, 44 - yOff, 320, horizonY - yOff, mtnEdge);
+
+              // Ground & 3D perspective neon grid
+              spr.fillRect(0, horizonY - yOff, 320, 240 - horizonY, tft.color565(10, 3, 22));
+              spr.drawFastHLine(0, horizonY - yOff, 320, tft.color565(34, 211, 238));
               uint16_t gridCol = tft.color565(217, 70, 239);
-              spr.drawFastHLine(0, 125 - yOff, 320, tft.color565(34, 211, 238));
-              int scroll = ((int)(t * 35.0f)) % 20;
-              for (int y = 130 + scroll; y < 240; y += 20) {
+              int scroll = ((int)(t * 36.0f)) % 22;
+              for (int y = horizonY + 8 + scroll; y < 240; y += 22) {
                 spr.drawFastHLine(0, y - yOff, 320, gridCol);
               }
-              for (int i = -6; i <= 6; i++) {
-                spr.drawLine(160 + i * 16, 125 - yOff, 160 + i * 52, 240 - yOff, gridCol);
+              for (int i = -7; i <= 7; i++) {
+                spr.drawLine(160 + i * 16, horizonY - yOff, 160 + i * 56, 240 - yOff, gridCol);
               }
             } else if (currentTheme == 4) {
               spr.fillSprite(tft.color565(20, 4, 8));
@@ -532,28 +633,187 @@ jobs:
             }
           }
 
-          void renderStrip(int yOff, unsigned long nowMs, float t, const char* dateBuf, int hour24, int minute, int second, bool validTime) {
+          void renderWifiListStrip(int yOff) {
+            spr.fillSprite(tft.color565(7, 11, 22));
+
+            spr.fillRect(0, 0 - yOff, 320, 34, tft.color565(13, 20, 38));
+            spr.drawFastHLine(0, 34 - yOff, 320, tft.color565(34, 211, 238));
+            spr.setTextDatum(ML_DATUM);
+            spr.setTextColor(tft.color565(34, 211, 238));
+            spr.drawString("Choose Home Wi-Fi", 10, 17 - yOff, 2);
+
+            spr.fillRoundRect(244, 5 - yOff, 68, 24, 6, tft.color565(15, 23, 42));
+            spr.drawRoundRect(244, 5 - yOff, 68, 24, 6, tft.color565(34, 211, 238));
+            spr.setTextDatum(MC_DATUM);
+            spr.setTextColor(tft.color565(241, 245, 249));
+            spr.drawString(isScanning ? "..." : "SCAN", 278, 17 - yOff, 2);
+
+            if (scannedCount == 0) {
+              spr.setTextDatum(MC_DATUM);
+              spr.setTextColor(tft.color565(148, 163, 184));
+              spr.drawString(isScanning ? "Scanning for Wi-Fi networks..." : "No networks found. Tap SCAN.", 160, 115 - yOff, 2);
+            } else {
+              int visible = min(scannedCount, 5);
+              for (int i = 0; i < visible; i++) {
+                int ry = 40 + i * 32;
+                spr.fillRoundRect(10, ry - yOff, 300, 28, 7, tft.color565(15, 23, 42));
+                spr.drawRoundRect(10, ry - yOff, 300, 28, 7, tft.color565(51, 65, 85));
+
+                String label = scannedSSIDs[i];
+                if (label.length() > 22) label = label.substring(0, 22) + "..";
+                spr.setTextDatum(ML_DATUM);
+                spr.setTextColor(tft.color565(248, 250, 252));
+                spr.drawString(label, 20, ry + 14 - yOff, 2);
+
+                spr.setTextDatum(MR_DATUM);
+                spr.setTextColor(scannedOpen[i] ? tft.color565(52, 211, 153) : tft.color565(250, 204, 21));
+                spr.drawString(scannedOpen[i] ? "OPEN" : "LOCK", 300, ry + 14 - yOff, 1);
+              }
+            }
+
+            spr.setTextDatum(ML_DATUM);
+            spr.setTextColor(tft.color565(148, 163, 184));
+            spr.drawString("Or join hotspot: CYD-Smart-Clock", 10, 218 - yOff, 1);
+
+            spr.fillRoundRect(250, 204 - yOff, 62, 26, 6, tft.color565(15, 23, 42));
+            spr.drawRoundRect(250, 204 - yOff, 62, 26, 6, tft.color565(100, 116, 139));
+            spr.setTextDatum(MC_DATUM);
+            spr.setTextColor(tft.color565(203, 213, 225));
+            spr.drawString("CLOCK", 281, 217 - yOff, 1);
+
+            spr.pushSprite(0, yOff);
+          }
+
+          void renderWifiPassStrip(int yOff, unsigned long nowMs) {
+            spr.fillSprite(tft.color565(7, 11, 22));
+
+            spr.fillRoundRect(6, 4 - yOff, 56, 24, 6, tft.color565(15, 23, 42));
+            spr.drawRoundRect(6, 4 - yOff, 56, 24, 6, tft.color565(100, 116, 139));
+            spr.setTextDatum(MC_DATUM);
+            spr.setTextColor(tft.color565(241, 245, 249));
+            spr.drawString("< BACK", 34, 16 - yOff, 1);
+
+            String title = selectedSSID;
+            if (title.length() > 16) title = title.substring(0, 16) + "..";
+            spr.setTextColor(tft.color565(34, 211, 238));
+            spr.drawString(title, 154, 16 - yOff, 2);
+
+            spr.fillRoundRect(246, 4 - yOff, 68, 24, 6, tft.color565(6, 182, 212));
+            spr.setTextColor(tft.color565(4, 47, 46));
+            spr.drawString("JOIN", 280, 16 - yOff, 2);
+
+            spr.fillRoundRect(6, 32 - yOff, 308, 26, 6, tft.color565(15, 23, 42));
+            spr.drawRoundRect(6, 32 - yOff, 308, 26, 6, tft.color565(34, 211, 238));
+            String shown = enteredPass;
+            if (shown.length() > 24) shown = shown.substring(shown.length() - 24);
+            if ((nowMs / 350UL) % 2 == 0) shown += "_";
+            spr.setTextDatum(ML_DATUM);
+            spr.setTextColor(tft.color565(248, 250, 252));
+            spr.drawString(shown.length() > 1 ? shown : "Enter password...", 14, 45 - yOff, 2);
+
+            const char* row0 = (kbPage == 2) ? "!@#$%^&*()" : "1234567890";
+            const char* row1 = (kbPage == 0) ? "qwertyuiop" : ((kbPage == 1) ? "QWERTYUIOP" : "-_=+[]{}|/");
+            const char* row2 = (kbPage == 0) ? "asdfghjkl"  : ((kbPage == 1) ? "ASDFGHJKL"  : ";:'\",.<>?~");
+            const char* row3 = (kbPage == 0) ? "zxcvbnm"    : ((kbPage == 1) ? "ZXCVBNM"    : "\\`~@#$%");
+
+            spr.setTextDatum(MC_DATUM);
+
+            for (int c = 0; c < 10; c++) {
+              int kx = 5 + c * 31;
+              spr.fillRoundRect(kx, 64 - yOff, 29, 38, 5, tft.color565(17, 24, 39));
+              spr.drawRoundRect(kx, 64 - yOff, 29, 38, 5, tft.color565(51, 65, 85));
+              char ch[2] = {row0[c], 0};
+              spr.setTextColor(tft.color565(241, 245, 249));
+              spr.drawString(ch, kx + 14, 83 - yOff, 2);
+            }
+
+            for (int c = 0; c < 10; c++) {
+              int kx = 5 + c * 31;
+              spr.fillRoundRect(kx, 106 - yOff, 29, 38, 5, tft.color565(17, 24, 39));
+              spr.drawRoundRect(kx, 106 - yOff, 29, 38, 5, tft.color565(51, 65, 85));
+              char ch[2] = {row1[c], 0};
+              spr.setTextColor(tft.color565(241, 245, 249));
+              spr.drawString(ch, kx + 14, 125 - yOff, 2);
+            }
+
+            int r2Len = strlen(row2);
+            int r2W = 310 / r2Len;
+            for (int c = 0; c < r2Len; c++) {
+              int kx = 5 + c * r2W;
+              spr.fillRoundRect(kx, 148 - yOff, r2W - 2, 38, 5, tft.color565(17, 24, 39));
+              spr.drawRoundRect(kx, 148 - yOff, r2W - 2, 38, 5, tft.color565(51, 65, 85));
+              char ch[2] = {row2[c], 0};
+              spr.setTextColor(tft.color565(241, 245, 249));
+              spr.drawString(ch, kx + (r2W - 2) / 2, 167 - yOff, 2);
+            }
+
+            spr.fillRoundRect(5, 190 - yOff, 46, 42, 5, tft.color565(30, 41, 59));
+            spr.drawRoundRect(5, 190 - yOff, 46, 42, 5, tft.color565(34, 211, 238));
+            spr.setTextColor(tft.color565(34, 211, 238));
+            spr.drawString(kbPage == 0 ? "ABC" : (kbPage == 1 ? "#+=" : "abc"), 28, 211 - yOff, 1);
+
+            for (int c = 0; c < 7; c++) {
+              int kx = 54 + c * 28;
+              spr.fillRoundRect(kx, 190 - yOff, 26, 42, 5, tft.color565(17, 24, 39));
+              spr.drawRoundRect(kx, 190 - yOff, 26, 42, 5, tft.color565(51, 65, 85));
+              char ch[2] = {row3[c], 0};
+              spr.setTextColor(tft.color565(241, 245, 249));
+              spr.drawString(ch, kx + 13, 211 - yOff, 2);
+            }
+
+            spr.fillRoundRect(252, 190 - yOff, 28, 42, 5, tft.color565(30, 41, 59));
+            spr.drawRoundRect(252, 190 - yOff, 28, 42, 5, tft.color565(100, 116, 139));
+            spr.setTextColor(tft.color565(241, 245, 249));
+            spr.drawString("_", 266, 211 - yOff, 2);
+
+            spr.fillRoundRect(283, 190 - yOff, 32, 42, 5, tft.color565(69, 10, 10));
+            spr.drawRoundRect(283, 190 - yOff, 32, 42, 5, tft.color565(248, 113, 113));
+            spr.setTextColor(tft.color565(254, 202, 202));
+            spr.drawString("DEL", 299, 211 - yOff, 1);
+
+            spr.pushSprite(0, yOff);
+          }
+
+          void renderConnectingStrip(int yOff) {
+            spr.fillSprite(tft.color565(7, 11, 22));
+            spr.fillRoundRect(20, 46 - yOff, 280, 148, 14, tft.color565(15, 23, 42));
+            spr.drawRoundRect(20, 46 - yOff, 280, 148, 14, tft.color565(34, 211, 238));
+            spr.setTextDatum(MC_DATUM);
+            spr.setTextColor(tft.color565(34, 211, 238));
+            spr.drawString(selectedSSID, 160, 82 - yOff, 4);
+            spr.setTextColor(connectFailed ? tft.color565(248, 113, 113) : tft.color565(241, 245, 249));
+            spr.drawString(connectStatusMsg, 160, 118 - yOff, 2);
+
+            if (connectFailed) {
+              spr.fillRoundRect(95, 146 - yOff, 130, 32, 8, tft.color565(6, 182, 212));
+              spr.setTextColor(tft.color565(4, 47, 46));
+              spr.drawString("TRY AGAIN", 160, 162 - yOff, 2);
+            }
+            spr.pushSprite(0, yOff);
+          }
+
+          void renderClockStrip(int yOff, unsigned long nowMs, float t, const char* dateBuf, int hour24, int minute, int second, bool validTime) {
             renderBackgroundStrip(yOff, t);
 
-            // Top Date Pill + Wi-Fi/Sync Status Dot
-            spr.fillRoundRect(46, 12 - yOff, 228, 26, 13, tft.color565(12, 18, 32));
-            spr.drawRoundRect(46, 12 - yOff, 228, 26, 13, tft.color565(34, 211, 238));
+            // Top Date Pill + Tappable Wi-Fi Status Indicator
+            spr.fillRoundRect(46, 8 - yOff, 228, 22, 11, tft.color565(12, 18, 32));
+            spr.drawRoundRect(46, 8 - yOff, 228, 22, 11, tft.color565(34, 211, 238));
 
-            uint16_t dotColor = tft.color565(34, 211, 238); // Cyan = Setup AP
+            uint16_t dotColor = tft.color565(34, 211, 238);
             if (validTime && WiFi.status() == WL_CONNECTED) {
-              dotColor = tft.color565(52, 211, 153); // Green = Auto-synced
+              dotColor = tft.color565(52, 211, 153);
             } else if (wifiSSID.length() > 0) {
-              dotColor = ((nowMs / 400UL) % 2 == 0) ? tft.color565(250, 204, 21) : tft.color565(71, 85, 105); // Yellow pulse = Connecting
+              dotColor = ((nowMs / 400UL) % 2 == 0) ? tft.color565(250, 204, 21) : tft.color565(71, 85, 105);
             }
-            spr.fillCircle(62, 25 - yOff, 4, dotColor);
+            spr.fillCircle(60, 19 - yOff, 4, dotColor);
 
             spr.setTextDatum(MC_DATUM);
             spr.setTextColor(tft.color565(224, 242, 254));
-            spr.drawString(dateBuf, 166, 25 - yOff, 2);
+            spr.drawString(dateBuf, 166, 19 - yOff, 2);
 
-            // Center Clock / Greeting Card
-            spr.fillRoundRect(24, 58 - yOff, 272, 114, 16, tft.color565(8, 12, 24));
-            spr.drawRoundRect(24, 58 - yOff, 272, 114, 16, tft.color565(51, 65, 85));
+            // Center Clock / Greeting Card (starts at y=72 so the Synthwave sun shines above it)
+            spr.fillRoundRect(30, 72 - yOff, 260, 104, 16, tft.color565(8, 12, 24));
+            spr.drawRoundRect(30, 72 - yOff, 260, 104, 16, tft.color565(51, 65, 85));
 
             unsigned long elapsedBoot = nowMs - bootStartMs;
             if (!skipGreeting && elapsedBoot < 5000UL) {
@@ -580,9 +840,9 @@ jobs:
 
               spr.setTextDatum(MC_DATUM);
               spr.setTextColor(tft.color565(34, 211, 238));
-              spr.drawString(buf1, 160, 102 - yOff, 4);
+              spr.drawString(buf1, 160, 110 - yOff, 4);
               spr.setTextColor(tft.color565(241, 245, 249));
-              spr.drawString(buf2, 160, 132 - yOff, 4);
+              spr.drawString(buf2, 160, 138 - yOff, 4);
             } else {
               int displayHour = hour24;
               const char* ampm = "";
@@ -602,15 +862,15 @@ jobs:
               spr.setTextDatum(MC_DATUM);
               spr.setTextColor(tft.color565(248, 250, 252));
               if (is24Hour) {
-                spr.drawString(mainTime, 138, 115 - yOff, 7);
+                spr.drawString(mainTime, 138, 124 - yOff, 7);
                 spr.setTextColor(tft.color565(34, 211, 238));
-                spr.drawString(secStr, 248, 124 - yOff, 4);
+                spr.drawString(secStr, 246, 133 - yOff, 4);
               } else {
-                spr.drawString(mainTime, 136, 115 - yOff, 7);
+                spr.drawString(mainTime, 136, 124 - yOff, 7);
                 spr.setTextColor(tft.color565(34, 211, 238));
-                spr.drawString(ampm, 248, 98 - yOff, 2);
+                spr.drawString(ampm, 246, 107 - yOff, 2);
                 spr.setTextColor(tft.color565(148, 163, 184));
-                spr.drawString(secStr, 248, 126 - yOff, 4);
+                spr.drawString(secStr, 246, 135 - yOff, 4);
               }
             }
 
@@ -638,6 +898,28 @@ jobs:
 
           void drawUI() {
             unsigned long nowMs = millis();
+
+            if (appMode == MODE_CLOCK && firstSetupPending && (skipGreeting || (nowMs - bootStartMs >= 5000UL))) {
+              firstSetupPending = false;
+              appMode = MODE_WIFI_LIST;
+            }
+
+            if (appMode == MODE_WIFI_LIST) {
+              renderWifiListStrip(0);
+              renderWifiListStrip(120);
+              return;
+            }
+            if (appMode == MODE_WIFI_PASS) {
+              renderWifiPassStrip(0, nowMs);
+              renderWifiPassStrip(120, nowMs);
+              return;
+            }
+            if (appMode == MODE_WIFI_CONNECTING) {
+              renderConnectingStrip(0);
+              renderConnectingStrip(120);
+              return;
+            }
+
             float t = nowMs / 1000.0f;
             updateParticles();
 
@@ -657,8 +939,8 @@ jobs:
               hour24 = (totalSec / 3600UL) % 24;
               minute = (totalSec / 60UL) % 60;
               second = totalSec % 60;
-              wday = 5;
-              mday = 4;
+              wday = 6;
+              mday = 5;
               mon = 11;
               year = 2026;
             }
@@ -669,14 +951,14 @@ jobs:
             char dateBuf[32];
             snprintf(dateBuf, sizeof(dateBuf), "%s  %s %02d, %d", daysOfWeek[wday], monthsOfYear[mon], mday, year);
 
-            renderStrip(0, nowMs, t, dateBuf, hour24, minute, second, validTime);
-            renderStrip(120, nowMs, t, dateBuf, hour24, minute, second, validTime);
+            renderClockStrip(0, nowMs, t, dateBuf, hour24, minute, second, validTime);
+            renderClockStrip(120, nowMs, t, dateBuf, hour24, minute, second, validTime);
           }
 
           void handleTouch() {
             if (!ts.tirqTouched() || !ts.touched()) return;
             unsigned long now = millis();
-            if (now - lastTouchMs < 260) return;
+            if (now - lastTouchMs < 210) return;
             lastTouchMs = now;
 
             TS_Point p = ts.getPoint();
@@ -685,12 +967,89 @@ jobs:
             x = constrain(x, 0, 319);
             y = constrain(y, 0, 239);
 
+            if (appMode == MODE_WIFI_LIST) {
+              if (y < 36 && x >= 240) {
+                startWifiScan();
+              } else if (y >= 200 && x >= 245) {
+                appMode = MODE_CLOCK;
+              } else if (y >= 38 && y <= 198 && scannedCount > 0) {
+                int idx = (y - 38) / 32;
+                int visible = min(scannedCount, 5);
+                if (idx >= 0 && idx < visible) {
+                  if (scannedOpen[idx]) {
+                    beginConnectToWifi(scannedSSIDs[idx], "");
+                  } else {
+                    selectedSSID = scannedSSIDs[idx];
+                    enteredPass = "";
+                    kbPage = 0;
+                    appMode = MODE_WIFI_PASS;
+                  }
+                }
+              }
+              return;
+            }
+
+            if (appMode == MODE_WIFI_PASS) {
+              if (y < 30) {
+                if (x < 68) {
+                  appMode = MODE_WIFI_LIST;
+                } else if (x > 240) {
+                  beginConnectToWifi(selectedSSID, enteredPass);
+                }
+                return;
+              }
+
+              const char* row0 = (kbPage == 2) ? "!@#$%^&*()" : "1234567890";
+              const char* row1 = (kbPage == 0) ? "qwertyuiop" : ((kbPage == 1) ? "QWERTYUIOP" : "-_=+[]{}|/");
+              const char* row2 = (kbPage == 0) ? "asdfghjkl"  : ((kbPage == 1) ? "ASDFGHJKL"  : ";:'\",.<>?~");
+              const char* row3 = (kbPage == 0) ? "zxcvbnm"    : ((kbPage == 1) ? "ZXCVBNM"    : "\\`~@#$%");
+
+              if (y >= 62 && y < 104) {
+                int c = constrain((x - 5) / 31, 0, 9);
+                enteredPass += row0[c];
+              } else if (y >= 104 && y < 146) {
+                int c = constrain((x - 5) / 31, 0, 9);
+                enteredPass += row1[c];
+              } else if (y >= 146 && y < 188) {
+                int r2Len = strlen(row2);
+                int r2W = 310 / r2Len;
+                int c = constrain((x - 5) / r2W, 0, r2Len - 1);
+                enteredPass += row2[c];
+              } else if (y >= 188) {
+                if (x < 52) {
+                  kbPage = (kbPage + 1) % 3;
+                } else if (x < 250) {
+                  int c = constrain((x - 54) / 28, 0, 6);
+                  enteredPass += row3[c];
+                } else if (x < 282) {
+                  enteredPass += ' ';
+                } else {
+                  if (enteredPass.length() > 0) {
+                    enteredPass.remove(enteredPass.length() - 1);
+                  }
+                }
+              }
+              return;
+            }
+
+            if (appMode == MODE_WIFI_CONNECTING) {
+              if (connectFailed) {
+                appMode = MODE_WIFI_PASS;
+              }
+              return;
+            }
+
+            // MODE_CLOCK touch handling
             if (!skipGreeting && (now - bootStartMs < 5000UL)) {
               skipGreeting = true;
               return;
             }
 
-            if (y >= 185) {
+            if (y <= 38) {
+              enableSetupHotspot();
+              startWifiScan();
+              appMode = MODE_WIFI_LIST;
+            } else if (y >= 185) {
               if (x < 130) {
                 currentTheme = (currentTheme + 1) % NUM_THEMES;
                 saveSettings();
@@ -702,7 +1061,7 @@ jobs:
                 applyBrightness();
                 saveSettings();
               }
-            } else if (y >= 50 && y <= 178) {
+            } else if (y >= 68 && y <= 178) {
               currentTheme = (currentTheme + 1) % NUM_THEMES;
               saveSettings();
             }
@@ -737,7 +1096,7 @@ jobs:
             initEffects();
             bootStartMs = millis();
 
-            startNetworkAsync();
+            startNetworkOnBoot();
             setupWebServer();
           }
 
@@ -750,21 +1109,21 @@ jobs:
           }
           EOF
 
-      - name: Compile ST7789 firmware with auto-sync
+      - name: Compile ST7789 firmware with fixed Synthwave sun
         run: |
-          pio run -e cyd_st7789_fixed
+          pio run -e cyd_st7789_wifi_setup
 
       - name: Merge full 0x0 flashable binary
         run: |
           mkdir -p release_bins
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-ST7789-AutoSync-0x0.bin \
+            -o release_bins/CYD-ST7789-SynthwaveFixed-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
-            0x1000 .pio/build/cyd_st7789_fixed/bootloader.bin \
-            0x8000 .pio/build/cyd_st7789_fixed/partitions.bin \
-            0x10000 .pio/build/cyd_st7789_fixed/firmware.bin
+            0x1000 .pio/build/cyd_st7789_wifi_setup/bootloader.bin \
+            0x8000 .pio/build/cyd_st7789_wifi_setup/partitions.bin \
+            0x10000 .pio/build/cyd_st7789_wifi_setup/firmware.bin
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -776,7 +1135,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.${{ github.run_number }}
-          name: CYD Smart Clock AutoSync v1.1.${{ github.run_number }}
+          tag_name: v1.3.${{ github.run_number }}
+          name: CYD Smart Clock SynthwaveFixed v1.3.${{ github.run_number }}
           files: |
-            release_bins/CYD-ST7789-AutoSync-0x0.bin
+            release_bins/CYD-ST7789-SynthwaveFixed-0x0.bin
