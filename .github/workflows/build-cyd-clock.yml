@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p src
           cat << 'EOF' > platformio.ini
-          [env:cyd_st7789_wifi_setup]
+          [env:cyd_st7789_24themes]
           platform = espressif32@6.9.0
           board = esp32dev
           framework = arduino
@@ -115,13 +115,13 @@ jobs:
           AppMode appMode = MODE_CLOCK;
 
           // Saved Settings
-          int currentTheme = 0;
+          int currentTheme = 6; // Start on Red Ocean or load saved preference
           bool is24Hour = false;
           int brightnessIndex = 0;
           const uint8_t brightnessLevels[4] = {255, 175, 95, 35};
           const char* brightnessLabels[4] = {"100%", "70%", "40%", "15%"};
 
-          const int NUM_THEMES = 12;
+          const int NUM_THEMES = 24;
           const char* themeNames[NUM_THEMES] = {
             "Aurora",
             "Starfield",
@@ -129,11 +129,23 @@ jobs:
             "Synthwave",
             "Lava Plasma",
             "Ocean Waves",
+            "Red Ocean",
             "Fireflies",
             "Cyber Rain",
             "Embers",
             "Galaxy",
             "Neon Pulse",
+            "Cyber Grid",
+            "Red Matrix",
+            "Eclipse",
+            "Snowfall",
+            "DNA Helix",
+            "Radar Sweep",
+            "Warp Tunnel",
+            "Dusk Waves",
+            "Toxic Wave",
+            "Meteors",
+            "Equalizer",
             "Night OLED"
           };
 
@@ -158,7 +170,7 @@ jobs:
           bool isScanning = false;
           String selectedSSID = "";
           String enteredPass = "";
-          int kbPage = 0; // 0 = lowercase, 1 = UPPERCASE, 2 = symbols
+          int kbPage = 0;
           String connectStatusMsg = "";
           bool connectFailed = false;
 
@@ -209,7 +221,7 @@ jobs:
 
           void loadSettings() {
             prefs.begin("cydclock", true);
-            currentTheme = prefs.getInt("theme", 0) % NUM_THEMES;
+            currentTheme = prefs.getInt("theme", 6) % NUM_THEMES;
             is24Hour = prefs.getBool("is24", false);
             brightnessIndex = prefs.getInt("brt", 0) % 4;
             manualTzHours = prefs.getInt("tz", 3);
@@ -262,19 +274,19 @@ jobs:
                   stars[i].z = 240.0f;
                 }
               }
-            } else if (currentTheme == 2) {
+            } else if (currentTheme == 2 || currentTheme == 13) {
               for (int c = 0; c < 40; c++) {
                 matrixCols[c] += matrixSpeeds[c];
                 if (matrixCols[c] > 350) matrixCols[c] = 0;
               }
-            } else if (currentTheme == 6) {
+            } else if (currentTheme == 7) {
               for (int i = 0; i < 22; i++) {
                 orbs[i].x += orbs[i].vx;
                 orbs[i].y += orbs[i].vy;
                 if (orbs[i].x < 5 || orbs[i].x > 315) orbs[i].vx = -orbs[i].vx;
                 if (orbs[i].y < 5 || orbs[i].y > 235) orbs[i].vy = -orbs[i].vy;
               }
-            } else if (currentTheme == 8) {
+            } else if (currentTheme == 9) {
               float t = millis() / 1000.0f;
               for (int i = 0; i < 35; i++) {
                 embers[i].y -= embers[i].vy;
@@ -431,7 +443,7 @@ jobs:
             html += "input,select,button{width:100%;padding:10px;margin-top:5px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;}";
             html += "button{background:#06b6d4;color:#042f2e;font-weight:bold;border:none;cursor:pointer;margin-top:14px;}";
             html += "</style></head><body>";
-            html += "<div class='card'><h2>CYD Smart Clock Wi-Fi Setup</h2>";
+            html += "<div class='card'><h2>CYD Smart Clock Control</h2>";
             if (WiFi.status() == WL_CONNECTED) {
               html += "<div class='status'>Connected to " + wifiSSID + " (IP: " + WiFi.localIP().toString() + ")</div>";
             } else {
@@ -447,10 +459,10 @@ jobs:
               html += "</select>";
             }
             html += "<label>Home Wi-Fi Name (SSID)</label>";
-            html += "<input id='ssid' type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter 2.4GHz Wi-Fi name' required>";
+            html += "<input id='ssid' type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter 2.4GHz Wi-Fi name'>";
             html += "<label>Wi-Fi Password</label>";
             html += "<input type='password' name='pass' value='" + wifiPass + "' placeholder='Enter Wi-Fi password'>";
-            html += "<label>Background Video Scene</label><select name='theme'>";
+            html += "<label>Background Video Scene (24 Themes)</label><select name='theme'>";
             for (int i = 0; i < NUM_THEMES; i++) {
               html += "<option value='" + String(i) + "'";
               if (i == currentTheme) html += " selected";
@@ -460,7 +472,7 @@ jobs:
             html += "<label>Time Format</label><select name='is24'>";
             html += "<option value='0'" + String(!is24Hour ? " selected" : "") + ">12-Hour (AM/PM)</option>";
             html += "<option value='1'" + String(is24Hour ? " selected" : "") + ">24-Hour</option></select>";
-            html += "<button type='submit'>Connect & Save Forever</button></form></div></body></html>";
+            html += "<button type='submit'>Save & Apply</button></form></div></body></html>";
             return html;
           }
 
@@ -474,11 +486,12 @@ jobs:
             server.on("/save", HTTP_POST, []() {
               if (server.hasArg("theme")) currentTheme = server.arg("theme").toInt() % NUM_THEMES;
               if (server.hasArg("is24")) is24Hour = (server.arg("is24").toInt() == 1);
-              String newSsid = server.hasArg("ssid") ? server.arg("ssid") : "";
-              String newPass = server.hasArg("pass") ? server.arg("pass") : "";
+              String newSsid = server.hasArg("ssid") ? server.arg("ssid") : wifiSSID;
+              String newPass = server.hasArg("pass") ? server.arg("pass") : wifiPass;
+              bool wifiChanged = (newSsid != wifiSSID || newPass != wifiPass);
               saveSettings();
-              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Connecting & Saving...</h2><p>Look at your CYD screen. Once connected, it will save this Wi-Fi automatically and sync the date & time on every boot.</p></body></html>");
-              if (newSsid.length() > 0) {
+              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Settings Saved!</h2><p><a href='/' style='color:#fff;'>Back</a></p></body></html>");
+              if (wifiChanged && newSsid.length() > 0) {
                 beginConnectToWifi(newSsid, newPass);
               }
             });
@@ -486,12 +499,14 @@ jobs:
           }
 
           void renderBackgroundStrip(int yOff, float t) {
-            if (currentTheme == 11) {
+            if (currentTheme == 23) {
+              // 23: Night OLED
               spr.fillSprite(TFT_BLACK);
               return;
             }
 
             if (currentTheme == 0) {
+              // 0: Aurora Borealis
               spr.fillSprite(tft.color565(4, 10, 22));
               for (int x = 0; x < 320; x += 4) {
                 float w1 = sinf(x * 0.02f + t * 1.4f) * 28.0f + cosf(x * 0.01f - t * 0.9f) * 18.0f;
@@ -501,6 +516,7 @@ jobs:
                 spr.drawFastVLine(x + 2, yTop + 26, 35, tft.color565(99, 102, 241));
               }
             } else if (currentTheme == 1) {
+              // 1: Starfield Warp
               spr.fillSprite(tft.color565(3, 5, 12));
               for (int i = 0; i < 70; i++) {
                 int sx = 160 + (int)((stars[i].x / stars[i].z) * 140.0f);
@@ -513,6 +529,7 @@ jobs:
                 }
               }
             } else if (currentTheme == 2) {
+              // 2: Matrix Green Rain
               spr.fillSprite(tft.color565(2, 10, 4));
               for (int c = 0; c < 40; c++) {
                 int x = c * 8 + 2;
@@ -528,38 +545,28 @@ jobs:
                 }
               }
             } else if (currentTheme == 3) {
-              // Synthwave 3D Horizon with prominent striped sun above the clock card
+              // 3: Synthwave 3D Horizon
               uint16_t skyCol = tft.color565(26, 7, 52);
               spr.fillSprite(skyCol);
-
               int horizonY = 72;
-              int sunCx = 160;
-              int sunCy = 70;
-
-              // Outer halo + glowing golden-to-pink retro sun
-              spr.fillCircle(sunCx, sunCy - yOff, 58, tft.color565(76, 18, 92));
-              spr.fillCircle(sunCx, sunCy - yOff, 52, tft.color565(251, 146, 60));
-              spr.fillCircle(sunCx, sunCy + 6 - yOff, 44, tft.color565(249, 115, 22));
-              spr.fillCircle(sunCx, sunCy + 14 - yOff, 36, tft.color565(236, 72, 153));
-
-              // Classic 80s horizontal scanline stripes cutting across the sun
+              spr.fillCircle(160, 70 - yOff, 58, tft.color565(76, 18, 92));
+              spr.fillCircle(160, 70 - yOff, 52, tft.color565(251, 146, 60));
+              spr.fillCircle(160, 76 - yOff, 44, tft.color565(249, 115, 22));
+              spr.fillCircle(160, 84 - yOff, 36, tft.color565(236, 72, 153));
               spr.fillRect(95, 45 - yOff, 130, 2, skyCol);
               spr.fillRect(95, 52 - yOff, 130, 3, skyCol);
               spr.fillRect(95, 60 - yOff, 130, 3, skyCol);
               spr.fillRect(95, 67 - yOff, 130, 4, skyCol);
 
-              // Flanking neon-edged mountain silhouettes along the horizon
               uint16_t mtnFill = tft.color565(16, 5, 34);
               uint16_t mtnEdge = tft.color565(192, 38, 211);
               spr.fillTriangle(0, horizonY - yOff, 42, 46 - yOff, 92, horizonY - yOff, mtnFill);
               spr.drawLine(0, horizonY - yOff, 42, 46 - yOff, mtnEdge);
               spr.drawLine(42, 46 - yOff, 92, horizonY - yOff, mtnEdge);
-
               spr.fillTriangle(228, horizonY - yOff, 278, 44 - yOff, 320, horizonY - yOff, mtnFill);
               spr.drawLine(228, horizonY - yOff, 278, 44 - yOff, mtnEdge);
               spr.drawLine(278, 44 - yOff, 320, horizonY - yOff, mtnEdge);
 
-              // Ground & 3D perspective neon grid
               spr.fillRect(0, horizonY - yOff, 320, 240 - horizonY, tft.color565(10, 3, 22));
               spr.drawFastHLine(0, horizonY - yOff, 320, tft.color565(34, 211, 238));
               uint16_t gridCol = tft.color565(217, 70, 239);
@@ -571,6 +578,7 @@ jobs:
                 spr.drawLine(160 + i * 16, horizonY - yOff, 160 + i * 56, 240 - yOff, gridCol);
               }
             } else if (currentTheme == 4) {
+              // 4: Lava Plasma
               spr.fillSprite(tft.color565(20, 4, 8));
               for (int y = yOff; y < yOff + 120; y += 8) {
                 for (int x = 0; x < 320; x += 8) {
@@ -582,6 +590,7 @@ jobs:
                 }
               }
             } else if (currentTheme == 5) {
+              // 5: Ocean Waves (Blue)
               spr.fillSprite(tft.color565(4, 18, 38));
               for (int layer = 0; layer < 4; layer++) {
                 uint16_t col = tft.color565(6, 65 + layer * 35, 120 + layer * 30);
@@ -592,11 +601,30 @@ jobs:
                 }
               }
             } else if (currentTheme == 6) {
+              // 6: Red Ocean (Crimson / Blood-Red Rolling Ocean Waves)
+              spr.fillSprite(tft.color565(18, 2, 5));
+              // Subtle glowing crimson moon in upper right sky
+              spr.fillCircle(268, 52 - yOff, 18, tft.color565(75, 8, 16));
+              spr.fillCircle(268, 52 - yOff, 12, tft.color565(165, 20, 32));
+
+              for (int layer = 0; layer < 4; layer++) {
+                uint16_t waveCol = tft.color565(70 + layer * 50, 6 + layer * 8, 12 + layer * 10);
+                uint16_t crestCol = tft.color565(140 + layer * 38, 30 + layer * 22, 35 + layer * 20);
+                int baseY = 88 + layer * 34;
+                for (int x = 0; x < 320; x += 4) {
+                  int wy = baseY + (int)(sinf(x * 0.032f + t * (1.6f + layer * 0.35f) + layer * 1.1f) * 12.0f);
+                  spr.fillRect(x, wy - yOff, 4, 240 - wy, waveCol);
+                  spr.drawFastHLine(x, wy - yOff, 4, crestCol);
+                }
+              }
+            } else if (currentTheme == 7) {
+              // 7: Fireflies Bokeh
               spr.fillSprite(tft.color565(6, 14, 18));
               for (int i = 0; i < 22; i++) {
                 spr.fillCircle((int)orbs[i].x, (int)orbs[i].y - yOff, orbs[i].r, orbs[i].color);
               }
-            } else if (currentTheme == 7) {
+            } else if (currentTheme == 8) {
+              // 8: Cyberpunk Rain
               spr.fillSprite(tft.color565(8, 10, 24));
               int offset = (int)(t * 180.0f);
               for (int i = 0; i < 45; i++) {
@@ -605,13 +633,15 @@ jobs:
                 uint16_t col = (i % 3 == 0) ? tft.color565(236, 72, 153) : tft.color565(34, 211, 238);
                 spr.drawLine(rx, ry, rx - 5, ry + 14, col);
               }
-            } else if (currentTheme == 8) {
+            } else if (currentTheme == 9) {
+              // 9: Fire Embers
               spr.fillSprite(tft.color565(18, 5, 2));
               for (int i = 0; i < 35; i++) {
                 uint16_t col = (embers[i].y > 140) ? tft.color565(251, 191, 36) : tft.color565(239, 68, 68);
                 spr.fillCircle((int)embers[i].x, (int)embers[i].y - yOff, embers[i].size, col);
               }
-            } else if (currentTheme == 9) {
+            } else if (currentTheme == 10) {
+              // 10: Spiral Galaxy
               spr.fillSprite(tft.color565(5, 4, 16));
               for (int i = 0; i < 90; i++) {
                 float angle = i * 0.22f + t * 0.9f;
@@ -623,12 +653,157 @@ jobs:
                   spr.fillCircle(gx, gy, (i < 25) ? 2 : 1, col);
                 }
               }
-            } else {
+            } else if (currentTheme == 11) {
+              // 11: Neon Pulse Waves
               spr.fillSprite(tft.color565(6, 8, 20));
               int baseR = ((int)(t * 32.0f)) % 35;
               for (int r = baseR; r < 190; r += 35) {
                 uint16_t col = (r % 70 < 35) ? tft.color565(6, 182, 212) : tft.color565(168, 85, 247);
                 spr.drawCircle(160, 120 - yOff, r, col);
+              }
+            } else if (currentTheme == 12) {
+              // 12: Cyber Grid (Dual 3D Floor & Ceiling)
+              spr.fillSprite(tft.color565(2, 8, 16));
+              uint16_t gCol = tft.color565(6, 182, 212);
+              uint16_t dimCol = tft.color565(14, 70, 100);
+              int scroll = ((int)(t * 40.0f)) % 20;
+              for (int y = 148 + scroll; y < 240; y += 20) {
+                spr.drawFastHLine(0, y - yOff, 320, gCol);
+              }
+              for (int y = 72 - scroll; y > 0; y -= 20) {
+                spr.drawFastHLine(0, y - yOff, 320, dimCol);
+              }
+              for (int i = -6; i <= 6; i++) {
+                spr.drawLine(160 + i * 18, 145 - yOff, 160 + i * 54, 240 - yOff, gCol);
+                spr.drawLine(160 + i * 18, 75 - yOff, 160 + i * 54, 0 - yOff, dimCol);
+              }
+            } else if (currentTheme == 13) {
+              // 13: Red Matrix (Crimson Digital Code Rain)
+              spr.fillSprite(tft.color565(12, 2, 3));
+              for (int c = 0; c < 40; c++) {
+                int x = c * 8 + 2;
+                int headY = matrixCols[c];
+                for (int k = 0; k < 12; k++) {
+                  int y = headY - k * 10 - yOff;
+                  if (y >= -8 && y < 120) {
+                    uint16_t col = (k == 0) ? tft.color565(255, 200, 205) : tft.color565(max(25, 235 - k * 18), 8, 18);
+                    char ch[2] = {(char)('0' + ((c + k + (int)(t * 8)) % 10)), 0};
+                    spr.setTextColor(col);
+                    spr.drawString(ch, x, y, 1);
+                  }
+                }
+              }
+            } else if (currentTheme == 14) {
+              // 14: Solar Eclipse
+              spr.fillSprite(tft.color565(3, 3, 8));
+              int pulse = (int)(sinf(t * 2.5f) * 3.0f);
+              spr.fillCircle(160, 72 - yOff, 58 + pulse, tft.color565(120, 45, 8));
+              spr.fillCircle(160, 72 - yOff, 51 + pulse, tft.color565(245, 158, 11));
+              spr.fillCircle(160, 72 - yOff, 47, tft.color565(254, 240, 138));
+              spr.fillCircle(160, 72 - yOff, 44, TFT_BLACK);
+            } else if (currentTheme == 15) {
+              // 15: Snowfall
+              spr.fillSprite(tft.color565(6, 12, 26));
+              for (int i = 0; i < 55; i++) {
+                int sx = ((i * 53 + (int)(sinf(t * 1.2f + i) * 14.0f)) % 320 + 320) % 320;
+                int sy = ((i * 37 + (int)(t * (22.0f + (i % 4) * 8.0f))) % 240) - yOff;
+                if (sy >= -3 && sy < 123) {
+                  uint16_t col = (i % 2 == 0) ? tft.color565(241, 245, 249) : tft.color565(147, 197, 253);
+                  spr.fillCircle(sx, sy, (i % 3 == 0) ? 2 : 1, col);
+                }
+              }
+            } else if (currentTheme == 16) {
+              // 16: DNA Helix
+              spr.fillSprite(tft.color565(5, 8, 20));
+              for (int x = 14; x < 310; x += 14) {
+                float phase = x * 0.035f + t * 2.4f;
+                int y1 = 120 + (int)(sinf(phase) * 68.0f);
+                int y2 = 120 + (int)(sinf(phase + 3.14159f) * 68.0f);
+                spr.drawLine(x, y1 - yOff, x, y2 - yOff, tft.color565(51, 65, 85));
+                spr.fillCircle(x, y1 - yOff, 3, tft.color565(34, 211, 238));
+                spr.fillCircle(x, y2 - yOff, 3, tft.color565(236, 72, 153));
+              }
+            } else if (currentTheme == 17) {
+              // 17: Radar Sweep
+              spr.fillSprite(tft.color565(2, 14, 6));
+              uint16_t ringCol = tft.color565(16, 110, 48);
+              spr.drawCircle(160, 120 - yOff, 38, ringCol);
+              spr.drawCircle(160, 120 - yOff, 76, ringCol);
+              spr.drawCircle(160, 120 - yOff, 114, ringCol);
+              spr.drawFastHLine(40, 120 - yOff, 240, ringCol);
+              spr.drawFastVLine(160, 6 - yOff, 228, ringCol);
+              for (int k = 0; k < 8; k++) {
+                float a = t * 1.9f - k * 0.08f;
+                int ex = 160 + (int)(cosf(a) * 114.0f);
+                int ey = 120 + (int)(sinf(a) * 114.0f) - yOff;
+                uint16_t sCol = tft.color565(10, max(30, 230 - k * 26), 40);
+                spr.drawLine(160, 120 - yOff, ex, ey, sCol);
+              }
+              spr.fillCircle(215, 62 - yOff, 3, tft.color565(74, 222, 128));
+              spr.fillCircle(98, 178 - yOff, 3, tft.color565(74, 222, 128));
+            } else if (currentTheme == 18) {
+              // 18: Warp Tunnel
+              spr.fillSprite(tft.color565(5, 5, 16));
+              float step = fmodf(t * 0.65f, 0.25f);
+              for (float s = step; s <= 1.05f; s += 0.25f) {
+                int hw = (int)(s * 160.0f);
+                int hh = (int)(s * 120.0f);
+                uint16_t col = ((int)(s * 8) % 2 == 0) ? tft.color565(34, 211, 238) : tft.color565(217, 70, 239);
+                spr.drawRect(160 - hw, 120 - hh - yOff, hw * 2, hh * 2, col);
+              }
+            } else if (currentTheme == 19) {
+              // 19: Dusk Waves (Sunset Sky + Dark Purple Ocean)
+              spr.fillSprite(tft.color565(28, 10, 42));
+              spr.fillCircle(160, 68 - yOff, 42, tft.color565(245, 158, 11));
+              spr.fillCircle(160, 74 - yOff, 34, tft.color565(239, 68, 68));
+              for (int layer = 0; layer < 3; layer++) {
+                uint16_t col = tft.color565(22 + layer * 12, 12 + layer * 8, 56 + layer * 22);
+                int baseY = 128 + layer * 36;
+                for (int x = 0; x < 320; x += 4) {
+                  int wy = baseY + (int)(sinf(x * 0.03f - t * (1.4f + layer * 0.3f) + layer) * 10.0f);
+                  spr.fillRect(x, wy - yOff, 4, 240 - wy, col);
+                }
+              }
+            } else if (currentTheme == 20) {
+              // 20: Toxic Wave (Neon Green & Acid Lime Waves)
+              spr.fillSprite(tft.color565(3, 10, 5));
+              for (int layer = 0; layer < 3; layer++) {
+                uint16_t col = tft.color565(12 + layer * 24, 95 + layer * 55, 20 + layer * 12);
+                int baseY = 105 + layer * 38;
+                for (int x = 0; x < 320; x += 4) {
+                  int wy = baseY + (int)(sinf(x * 0.034f + t * (1.8f + layer * 0.3f) + layer) * 13.0f);
+                  spr.fillRect(x, wy - yOff, 4, 240 - wy, col);
+                  spr.drawFastHLine(x, wy - yOff, 4, tft.color565(163, 230, 53));
+                }
+              }
+            } else if (currentTheme == 21) {
+              // 21: Meteors
+              spr.fillSprite(tft.color565(4, 6, 16));
+              for (int i = 0; i < 10; i++) {
+                float period = 2.0f + (i % 3) * 0.55f;
+                float p = fmodf(t + i * 0.73f, period) / period;
+                int x0 = 70 + (i * 53) % 250;
+                int mx = x0 - (int)(p * 210.0f);
+                int my = -10 + (int)(p * 255.0f);
+                for (int k = 0; k < 6; k++) {
+                  int tx = mx + k * 4;
+                  int ty = my - k * 5 - yOff;
+                  uint16_t col = (k == 0) ? TFT_WHITE : tft.color565(34, max(30, 211 - k * 32), 238);
+                  spr.fillCircle(tx, ty, (k < 2) ? 2 : 1, col);
+                }
+              }
+            } else {
+              // 22: Equalizer
+              spr.fillSprite(tft.color565(6, 8, 18));
+              for (int b = 0; b < 16; b++) {
+                float amp = (sinf(t * 4.5f + b * 0.7f) + cosf(t * 2.9f - b * 1.1f) + 2.0f) * 0.25f;
+                int barH = 24 + (int)(amp * 175.0f);
+                int bx = 8 + b * 19;
+                int topY = 236 - barH;
+                for (int sy = 230; sy >= topY; sy -= 7) {
+                  uint16_t col = (sy < 95) ? tft.color565(236, 72, 153) : ((sy < 160) ? tft.color565(168, 85, 247) : tft.color565(34, 211, 238));
+                  spr.fillRect(bx, sy - yOff, 14, 5, col);
+                }
               }
             }
           }
@@ -811,7 +986,7 @@ jobs:
             spr.setTextColor(tft.color565(224, 242, 254));
             spr.drawString(dateBuf, 166, 19 - yOff, 2);
 
-            // Center Clock / Greeting Card (starts at y=72 so the Synthwave sun shines above it)
+            // Center Clock / Greeting Card
             spr.fillRoundRect(30, 72 - yOff, 260, 104, 16, tft.color565(8, 12, 24));
             spr.drawRoundRect(30, 72 - yOff, 260, 104, 16, tft.color565(51, 65, 85));
 
@@ -1109,21 +1284,21 @@ jobs:
           }
           EOF
 
-      - name: Compile ST7789 firmware with fixed Synthwave sun
+      - name: Compile ST7789 firmware with 24 themes
         run: |
-          pio run -e cyd_st7789_wifi_setup
+          pio run -e cyd_st7789_24themes
 
       - name: Merge full 0x0 flashable binary
         run: |
           mkdir -p release_bins
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-ST7789-SynthwaveFixed-0x0.bin \
+            -o release_bins/CYD-ST7789-24Themes-RedOcean-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
-            0x1000 .pio/build/cyd_st7789_wifi_setup/bootloader.bin \
-            0x8000 .pio/build/cyd_st7789_wifi_setup/partitions.bin \
-            0x10000 .pio/build/cyd_st7789_wifi_setup/firmware.bin
+            0x1000 .pio/build/cyd_st7789_24themes/bootloader.bin \
+            0x8000 .pio/build/cyd_st7789_24themes/partitions.bin \
+            0x10000 .pio/build/cyd_st7789_24themes/firmware.bin
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -1135,7 +1310,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.${{ github.run_number }}
-          name: CYD Smart Clock SynthwaveFixed v1.3.${{ github.run_number }}
+          tag_name: v1.4.${{ github.run_number }}
+          name: CYD Smart Clock 24 Themes v1.4.${{ github.run_number }}
           files: |
-            release_bins/CYD-ST7789-SynthwaveFixed-0x0.bin
+            release_bins/CYD-ST7789-24Themes-RedOcean-0x0.bin
