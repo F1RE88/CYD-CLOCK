@@ -78,10 +78,15 @@ jobs:
           #include <TFT_eSPI.h>
           #include <XPT2046_Touchscreen.h>
           #include <WiFi.h>
+          #include <HTTPClient.h>
           #include <WebServer.h>
           #include <Preferences.h>
           #include <time.h>
           #include <math.h>
+
+          // Optional: Put your 2.4GHz Wi-Fi here for instant zero-setup auto-connect right after flashing
+          #define DEFAULT_WIFI_SSID ""
+          #define DEFAULT_WIFI_PASS ""
 
           // CYD (ESP32-2432S028R) Touchscreen Pins (VSPI)
           #define XPT2046_IRQ 36
@@ -126,11 +131,16 @@ jobs:
             "Night OLED"
           };
 
-          // Wi-Fi & Timezone
+          // Automatic Wi-Fi & Timezone State
           String wifiSSID = "";
           String wifiPass = "";
-          int tzOffsetHours = 3; // Default UTC+3 (Saudi Arabia)
-          bool wifiConnected = false;
+          int manualTzHours = 3;
+          long activeTzOffsetSec = 3 * 3600L;
+          bool autoTimezone = true;
+          bool timeSynced = false;
+          bool apActive = false;
+          unsigned long wifiAttemptStartMs = 0;
+          unsigned long lastNetCheckMs = 0;
 
           // Startup 5-Second Typewriter State
           unsigned long bootStartMs = 0;
@@ -170,7 +180,8 @@ jobs:
             prefs.putInt("theme", currentTheme);
             prefs.putBool("is24", is24Hour);
             prefs.putInt("brt", brightnessIndex);
-            prefs.putInt("tz", tzOffsetHours);
+            prefs.putInt("tz", manualTzHours);
+            prefs.putBool("autotz", autoTimezone);
             prefs.putString("ssid", wifiSSID);
             prefs.putString("pass", wifiPass);
             prefs.end();
@@ -181,10 +192,12 @@ jobs:
             currentTheme = prefs.getInt("theme", 0) % NUM_THEMES;
             is24Hour = prefs.getBool("is24", false);
             brightnessIndex = prefs.getInt("brt", 0) % 4;
-            tzOffsetHours = prefs.getInt("tz", 3);
-            wifiSSID = prefs.getString("ssid", "");
-            wifiPass = prefs.getString("pass", "");
+            manualTzHours = prefs.getInt("tz", 3);
+            autoTimezone = prefs.getBool("autotz", true);
+            wifiSSID = prefs.getString("ssid", DEFAULT_WIFI_SSID);
+            wifiPass = prefs.getString("pass", DEFAULT_WIFI_PASS);
             prefs.end();
+            activeTzOffsetSec = manualTzHours * 3600L;
           }
 
           void initEffects() {
@@ -254,29 +267,72 @@ jobs:
             }
           }
 
-          void syncNTP() {
-            configTime(tzOffsetHours * 3600L, 0, "pool.ntp.org", "time.nist.gov");
+          void detectTimezoneAndSyncNTP() {
+            activeTzOffsetSec = manualTzHours * 3600L;
+            if (autoTimezone && WiFi.status() == WL_CONNECTED) {
+              HTTPClient http;
+              http.setConnectTimeout(1500);
+              http.setTimeout(1500);
+              if (http.begin("http://ip-api.com/json/?fields=status,offset")) {
+                int code = http.GET();
+                if (code == 200) {
+                  String payload = http.getString();
+                  int idx = payload.indexOf("\"offset\":");
+                  if (idx != -1) {
+                    long detectedOffset = payload.substring(idx + 9).toInt();
+                    if (detectedOffset >= -43200L && detectedOffset <= 50400L) {
+                      activeTzOffsetSec = detectedOffset;
+                    }
+                  }
+                }
+                http.end();
+              }
+            }
+            configTime(activeTzOffsetSec, 0, "pool.ntp.org", "time.nist.gov");
+            timeSynced = true;
           }
 
-          void connectWiFi() {
+          void startNetworkAsync() {
+            WiFi.persistent(false);
+            WiFi.setAutoReconnect(true);
             if (wifiSSID.length() == 0) {
               WiFi.mode(WIFI_AP);
               WiFi.softAP("CYD-Smart-Clock");
-              wifiConnected = false;
+              apActive = true;
               return;
             }
-            WiFi.mode(WIFI_AP_STA);
-            WiFi.softAP("CYD-Smart-Clock");
+            WiFi.mode(WIFI_STA);
             WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
-            unsigned long startAttempt = millis();
-            while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 5000) {
-              delay(100);
-            }
+            wifiAttemptStartMs = millis();
+            apActive = false;
+            timeSynced = false;
+          }
+
+          void handleNetwork() {
+            unsigned long now = millis();
+            if (now - lastNetCheckMs < 500) return;
+            lastNetCheckMs = now;
+
+            if (wifiSSID.length() == 0) return;
+
             if (WiFi.status() == WL_CONNECTED) {
-              wifiConnected = true;
-              syncNTP();
+              if (apActive) {
+                WiFi.softAPdisconnect(true);
+                WiFi.mode(WIFI_STA);
+                apActive = false;
+              }
+              if (!timeSynced) {
+                detectTimezoneAndSyncNTP();
+              }
             } else {
-              wifiConnected = false;
+              timeSynced = false;
+              // If router isn't found within 12s, enable fallback setup AP while still retrying Wi-Fi
+              if (!apActive && (now - wifiAttemptStartMs > 12000UL)) {
+                WiFi.mode(WIFI_AP_STA);
+                WiFi.softAP("CYD-Smart-Clock");
+                WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+                apActive = true;
+              }
             }
           }
 
@@ -285,12 +341,18 @@ jobs:
             html += "<title>CYD Smart Clock</title><style>";
             html += "body{background:#090d16;color:#f1f5f9;font-family:sans-serif;max-width:420px;margin:20px auto;padding:16px;}";
             html += ".card{background:#111827;border:1px solid #1f2937;border-radius:14px;padding:16px;margin-bottom:14px;}";
-            html += "h2{color:#22d3ee;margin:0 0 10px 0;font-size:18px;}";
+            html += "h2{color:#22d3ee;margin:0 0 8px 0;font-size:18px;}";
+            html += ".status{font-size:12px;color:#34d399;margin-bottom:12px;}";
             html += "label{display:block;font-size:12px;color:#94a3b8;margin-top:10px;}";
             html += "input,select,button{width:100%;padding:10px;margin-top:5px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#fff;box-sizing:border-box;}";
             html += "button{background:#06b6d4;color:#042f2e;font-weight:bold;border:none;cursor:pointer;margin-top:14px;}";
             html += "</style></head><body>";
             html += "<div class='card'><h2>CYD Smart Clock Control</h2>";
+            if (WiFi.status() == WL_CONNECTED) {
+              html += "<div class='status'>Connected to " + wifiSSID + " (IP: " + WiFi.localIP().toString() + ")</div>";
+            } else {
+              html += "<div class='status' style='color:#fbbf24;'>Setup Mode (Connect Wi-Fi below for Auto Sync)</div>";
+            }
             html += "<form action='/save' method='POST'>";
             html += "<label>Background Video Scene</label><select name='theme'>";
             for (int i = 0; i < NUM_THEMES; i++) {
@@ -309,13 +371,16 @@ jobs:
               html += ">" + String(brightnessLabels[i]) + "</option>";
             }
             html += "</select>";
-            html += "<label>Timezone Offset (UTC Hours)</label>";
-            html += "<input type='number' name='tz' min='-12' max='14' value='" + String(tzOffsetHours) + "'>";
-            html += "<label>Wi-Fi SSID (for Auto NTP Time)</label>";
-            html += "<input type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter Wi-Fi name'>";
+            html += "<label>Timezone Mode</label><select name='autotz'>";
+            html += "<option value='1'" + String(autoTimezone ? " selected" : "") + ">Automatic (Detect by Location)</option>";
+            html += "<option value='0'" + String(!autoTimezone ? " selected" : "") + ">Manual UTC Offset</option></select>";
+            html += "<label>Manual UTC Offset (Fallback Hours)</label>";
+            html += "<input type='number' name='tz' min='-12' max='14' value='" + String(manualTzHours) + "'>";
+            html += "<label>2.4 GHz Wi-Fi Name (SSID)</label>";
+            html += "<input type='text' name='ssid' value='" + wifiSSID + "' placeholder='Enter 2.4GHz Wi-Fi name'>";
             html += "<label>Wi-Fi Password</label>";
             html += "<input type='password' name='pass' value='" + wifiPass + "' placeholder='Enter Wi-Fi password'>";
-            html += "<button type='submit'>Save & Apply</button></form></div></body></html>";
+            html += "<button type='submit'>Save & Auto-Sync</button></form></div></body></html>";
             return html;
           }
 
@@ -330,18 +395,19 @@ jobs:
                 brightnessIndex = server.arg("brt").toInt() % 4;
                 applyBrightness();
               }
-              if (server.hasArg("tz")) tzOffsetHours = server.arg("tz").toInt();
+              if (server.hasArg("autotz")) autoTimezone = (server.arg("autotz").toInt() == 1);
+              if (server.hasArg("tz")) manualTzHours = server.arg("tz").toInt();
               String newSsid = server.hasArg("ssid") ? server.arg("ssid") : wifiSSID;
               String newPass = server.hasArg("pass") ? server.arg("pass") : wifiPass;
               bool wifiChanged = (newSsid != wifiSSID || newPass != wifiPass);
               wifiSSID = newSsid;
               wifiPass = newPass;
               saveSettings();
-              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Settings Saved!</h2><p><a href='/' style='color:#fff;'>Back</a></p></body></html>");
+              server.send(200, "text/html", "<html><body style='background:#090d16;color:#22d3ee;font-family:sans-serif;text-align:center;padding:40px;'><h2>Settings Saved!</h2><p>Your CYD will now auto-connect and sync on every boot.</p><p><a href='/' style='color:#fff;'>Back</a></p></body></html>");
               if (wifiChanged) {
-                connectWiFi();
+                startNetworkAsync();
               } else if (WiFi.status() == WL_CONNECTED) {
-                syncNTP();
+                detectTimezoneAndSyncNTP();
               }
             });
             server.begin();
@@ -466,15 +532,24 @@ jobs:
             }
           }
 
-          void renderStrip(int yOff, unsigned long nowMs, float t, const char* dateBuf, int hour24, int minute, int second) {
+          void renderStrip(int yOff, unsigned long nowMs, float t, const char* dateBuf, int hour24, int minute, int second, bool validTime) {
             renderBackgroundStrip(yOff, t);
 
-            // Top Date Pill
-            spr.fillRoundRect(52, 12 - yOff, 216, 26, 13, tft.color565(12, 18, 32));
-            spr.drawRoundRect(52, 12 - yOff, 216, 26, 13, tft.color565(34, 211, 238));
+            // Top Date Pill + Wi-Fi/Sync Status Dot
+            spr.fillRoundRect(46, 12 - yOff, 228, 26, 13, tft.color565(12, 18, 32));
+            spr.drawRoundRect(46, 12 - yOff, 228, 26, 13, tft.color565(34, 211, 238));
+
+            uint16_t dotColor = tft.color565(34, 211, 238); // Cyan = Setup AP
+            if (validTime && WiFi.status() == WL_CONNECTED) {
+              dotColor = tft.color565(52, 211, 153); // Green = Auto-synced
+            } else if (wifiSSID.length() > 0) {
+              dotColor = ((nowMs / 400UL) % 2 == 0) ? tft.color565(250, 204, 21) : tft.color565(71, 85, 105); // Yellow pulse = Connecting
+            }
+            spr.fillCircle(62, 25 - yOff, 4, dotColor);
+
             spr.setTextDatum(MC_DATUM);
             spr.setTextColor(tft.color565(224, 242, 254));
-            spr.drawString(dateBuf, 160, 25 - yOff, 2);
+            spr.drawString(dateBuf, 166, 25 - yOff, 2);
 
             // Center Clock / Greeting Card
             spr.fillRoundRect(24, 58 - yOff, 272, 114, 16, tft.color565(8, 12, 24));
@@ -567,9 +642,9 @@ jobs:
             updateParticles();
 
             struct tm timeinfo;
-            bool hasNtp = getLocalTime(&timeinfo, 1);
+            bool validTime = getLocalTime(&timeinfo, 0) && (timeinfo.tm_year + 1900 >= 2025);
             int hour24, minute, second, wday, mday, mon, year;
-            if (hasNtp) {
+            if (validTime) {
               hour24 = timeinfo.tm_hour;
               minute = timeinfo.tm_min;
               second = timeinfo.tm_sec;
@@ -594,8 +669,8 @@ jobs:
             char dateBuf[32];
             snprintf(dateBuf, sizeof(dateBuf), "%s  %s %02d, %d", daysOfWeek[wday], monthsOfYear[mon], mday, year);
 
-            renderStrip(0, nowMs, t, dateBuf, hour24, minute, second);
-            renderStrip(120, nowMs, t, dateBuf, hour24, minute, second);
+            renderStrip(0, nowMs, t, dateBuf, hour24, minute, second, validTime);
+            renderStrip(120, nowMs, t, dateBuf, hour24, minute, second, validTime);
           }
 
           void handleTouch() {
@@ -662,11 +737,12 @@ jobs:
             initEffects();
             bootStartMs = millis();
 
-            connectWiFi();
+            startNetworkAsync();
             setupWebServer();
           }
 
           void loop() {
+            handleNetwork();
             server.handleClient();
             handleTouch();
             drawUI();
@@ -674,7 +750,7 @@ jobs:
           }
           EOF
 
-      - name: Compile ST7789 firmware with fixed colors
+      - name: Compile ST7789 firmware with auto-sync
         run: |
           pio run -e cyd_st7789_fixed
 
@@ -682,7 +758,7 @@ jobs:
         run: |
           mkdir -p release_bins
           python -m esptool --chip esp32 merge_bin \
-            -o release_bins/CYD-ST7789-FixedColors-0x0.bin \
+            -o release_bins/CYD-ST7789-AutoSync-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
             --flash_size 4MB \
@@ -700,7 +776,7 @@ jobs:
         if: startsWith(github.ref, 'refs/heads/')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: CYD Smart Clock Firmware v1.0.${{ github.run_number }}
+          tag_name: v1.1.${{ github.run_number }}
+          name: CYD Smart Clock AutoSync v1.1.${{ github.run_number }}
           files: |
-            release_bins/CYD-ST7789-FixedColors-0x0.bin
+            release_bins/CYD-ST7789-AutoSync-0x0.bin
