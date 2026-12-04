@@ -40,7 +40,7 @@ jobs:
           board_build.partitions = min_spiffs.csv
           lib_deps =
             bodmer/TFT_eSPI@^2.5.43
-            paulstoffregen/XPT2046_Touchscreen@^1.4
+            https://github.com/PaulStoffregen/XPT2046_Touchscreen.git
           build_flags =
             -D USER_SETUP_LOADED=1
             -D ILI9341_DRIVER=1
@@ -647,7 +647,7 @@ jobs:
             tft.init();
             tft.setRotation(1);
             tft.fillScreen(TFT_BLACK);
-            spr.setColorDepth(16);
+            spr.setColorDepth(8);
             spr.createSprite(320, 240);
 
             // Initialize Separate VSPI Touchscreen
@@ -680,7 +680,7 @@ jobs:
           cp .pio/build/esp32_cyd/bootloader.bin release_bins/
           cp .pio/build/esp32_cyd/partitions.bin release_bins/
           cp .pio/build/esp32_cyd/firmware.bin release_bins/
-          esptool.py --chip esp32 merge_bin \
+          python -m esptool --chip esp32 merge_bin \
             -o release_bins/CYD-Smart-Clock-FULL-0x0.bin \
             --flash_mode dio \
             --flash_freq 40m \
