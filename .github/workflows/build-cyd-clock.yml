@@ -1,0 +1,782 @@
+name: Build ESP32 CYD Smart Clock Firmware
+
+on:
+push:
+branches: [ main, master ]
+workflow_dispatch:
+
+permissions:
+contents: write
+
+jobs:
+build-firmware:
+runs-on: ubuntu-latest
+
+steps:
+  - name: Checkout Repository
+    uses: actions/checkout@v4
+
+  - name: Generate PlatformIO Project & ESP32 CYD C++ Firmware
+    run: |
+      mkdir -p src
+
+      # 1. Generate platformio.ini configured for ESP32-2432S028R (CYD)
+      python3 -c 'open("platformio.ini", "w").write("""[env:esp32_cyd]
+      platform = espressif32
+      board = esp32dev
+      framework = arduino
+      monitor_speed = 115200
+      board_build.partitions = min_spiffs.csv
+
+      lib_deps =
+        bodmer/TFT_eSPI@^2.5.43
+        paulstoffregen/XPT2046_Touchscreen@^1.4
+
+      build_flags =
+        -DUSER_SETUP_LOADED=1
+        -DILI9341_2_DRIVER=1
+        -DTFT_WIDTH=240
+        -DTFT_HEIGHT=320
+        -DTFT_MISO=12
+        -DTFT_MOSI=13
+        -DTFT_SCLK=14
+        -DTFT_CS=15
+        -DTFT_DC=2
+        -DTFT_RST=-1
+        -DTFT_BL=21
+        -DTFT_BACKLIGHT_ON=HIGH
+        -DLOAD_GLCD=1
+        -DLOAD_FONT2=1
+        -DLOAD_FONT4=1
+        -DLOAD_FONT6=1
+        -DLOAD_FONT7=1
+        -DLOAD_FONT8=1
+        -DLOAD_GFXFF=1
+        -DSMOOTH_FONT=1
+        -DSPI_FREQUENCY=40000000
+        -DSPI_READ_FREQUENCY=20000000
+      """)'
+
+      # 2. Generate Complete Native ESP32 CYD Firmware (src/main.cpp)
+      python3 -c 'open("src/main.cpp", "w").write("""#include 
+      #include 
+      #include 
+      #include 
+      #include 
+      #include 
+      #include 
+      #include 
+
+      // ====================================================================
+      // HARDWARE PIN DEFINITIONS FOR ESP32-2432S028R (CHEAP YELLOW DISPLAY)
+      // ====================================================================
+      #define TFT_BL_PIN    21
+      #define XPT2046_IRQ   36
+      #define XPT2046_MOSI  32
+      #define XPT2046_MISO  39
+      #define XPT2046_CLK   25
+      #define XPT2046_CS    33
+
+      // Screen Dimensions (Landscape)
+      #define SCREEN_W      320
+      #define SCREEN_H      240
+      #define HALF_H        120
+
+      // Initialize Display & Separate Touch SPI Bus
+      TFT_eSPI tft = TFT_eSPI();
+      TFT_eSprite spr = TFT_eSprite(&tft);
+      SPIClass touchSPI = SPIClass(VSPI);
+      XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+
+      // Persistent Storage & Web Config Server
+      Preferences prefs;
+      WebServer server(80);
+
+      // ====================================================================
+      // SYSTEM STATE & CONFIGURATION
+      // ====================================================================
+      const int NUM_THEMES = 12;
+      const char* themeNames[NUM_THEMES] = {
+        "AURORA", "WARP", "MATRIX", "SYNTH", "PLASMA", "OCEAN",
+        "BOKEH",  "RAIN", "EMBERS", "GALAXY", "WAVES",  "OLED"
+      };
+
+      const uint8_t brightnessValues[4] = { 255, 178, 102, 38 };
+      const char* brightnessLabels[4]   = { "100%", "70%", "40%", "15%" };
+
+      int currentTheme    = 0;
+      bool is24Hour       = false;
+      int brightnessIndex = 0;
+
+      String wifiSSID     = "";
+      String wifiPass     = "";
+      long gmtOffsetSec   = 3 * 3600; // Default UTC+3 (adjustable via Web Portal)
+      bool wifiConnected  = false;
+      bool apModeActive   = false;
+
+      unsigned long lastTouchMs = 0;
+      float animTime = 0.0f;
+
+      // Power-On Typewriter Greeting State (5 seconds in place of time)
+      bool bootGreetingActive = true;
+      unsigned long bootGreetingStartMs = 0;
+      const unsigned long BOOT_GREETING_DURATION_MS = 5000;
+      const char* bootLine1Full = "Good evening Hamza";
+      const char* bootLine2Full = "Welcome back";
+
+      // Offline fallback clock start timestamp (Dec 04, 2026 12:00:00)
+      time_t fallbackEpoch = 1796385600;
+      unsigned long bootMillis = 0;
+
+      // ====================================================================
+      // PARTICLE & SCENE STRUCTURES FOR 12 MOVING BACKGROUNDS
+      // ====================================================================
+      struct Star3D { float x, y, z; };
+      Star3D warpStars[80];
+
+      float matrixDrops[32];
+
+      struct Orb { float x, y, r, vx, vy, phase; uint16_t color; };
+      Orb bokehOrbs[18];
+
+      struct RainDrop { float x, y, len, speed; uint16_t color; };
+      RainDrop rainDrops[60];
+
+      struct Ember { float x, y, r, vy, sway; };
+      Ember embers[40];
+
+      struct GalaxyStar { float angle, dist, speed; uint16_t color; };
+      GalaxyStar galaxyStars[95];
+
+      struct MicroStar { int16_t x, y; float phase; };
+      MicroStar bgStars[35];
+
+      // ====================================================================
+      // HELPER: RGB565 COLOR MIXING & PWM BACKLIGHT
+      // ====================================================================
+      uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+        return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+      }
+
+      void applyBacklight() {
+        uint8_t duty = brightnessValues[brightnessIndex];
+        #if ESP_ARDUINO_VERSION_MAJOR >= 3
+          ledcWrite(TFT_BL_PIN, duty);
+        #else
+          ledcWrite(0, duty);
+        #endif
+      }
+
+      void initSceneParticles() {
+        for (int i = 0; i < 80; i++) {
+          warpStars[i].x = random(-SCREEN_W, SCREEN_W);
+          warpStars[i].y = random(-SCREEN_H, SCREEN_H);
+          warpStars[i].z = random(10, SCREEN_W);
+        }
+        for (int i = 0; i < 32; i++) {
+          matrixDrops[i] = random(-24, 0);
+        }
+        uint16_t bokehPalette[4] = {
+          rgb565(180, 130, 20), rgb565(160, 100, 10),
+          rgb565(30, 140, 90),  rgb565(200, 170, 40)
+        };
+        for (int i = 0; i < 18; i++) {
+          bokehOrbs[i] = {
+            (float)random(0, SCREEN_W), (float)random(0, SCREEN_H),
+            (float)random(5, 16),
+            (random(-40, 40)) / 100.0f, (random(-40, 40)) / 100.0f,
+            (random(0, 628)) / 100.0f, bokehPalette[i % 4]
+          };
+        }
+        for (int i = 0; i < 60; i++) {
+          rainDrops[i] = {
+            (float)random(0, SCREEN_W + 40), (float)random(0, SCREEN_H),
+            (float)random(8, 18), (float)random(4, 9),
+            (i % 3 == 0) ? rgb565(236, 72, 153) : rgb565(99, 102, 241)
+          };
+        }
+        for (int i = 0; i < 40; i++) {
+          embers[i] = {
+            (float)random(0, SCREEN_W), (float)random(0, SCREEN_H),
+            (float)random(1, 4), -(random(60, 160) / 100.0f),
+            (random(0, 628)) / 100.0f
+          };
+        }
+        for (int i = 0; i < 95; i++) {
+          float d = random(6, 175);
+          galaxyStars[i] = {
+            (random(0, 628)) / 100.0f,
+            d,
+            0.006f + (1.2f / (d + 20.0f)),
+            (i % 2 == 0) ? rgb565(167, 139, 250) : rgb565(56, 189, 248)
+          };
+        }
+        for (int i = 0; i < 35; i++) {
+          bgStars[i] = {
+            (int16_t)random(0, SCREEN_W),
+            (int16_t)random(0, SCREEN_H),
+            (random(0, 628)) / 100.0f
+          };
+        }
+      }
+
+      void updateParticles() {
+        animTime += 0.04f;
+        if (currentTheme == 1) { // WARP
+          for (int i = 0; i < 80; i++) {
+            warpStars[i].z -= 5.0f;
+            if (warpStars[i].z <= 2.0f) {
+              warpStars[i].x = random(-SCREEN_W, SCREEN_W);
+              warpStars[i].y = random(-SCREEN_H, SCREEN_H);
+              warpStars[i].z = SCREEN_W;
+            }
+          }
+        } else if (currentTheme == 2) { // MATRIX
+          for (int i = 0; i < 32; i++) {
+            matrixDrops[i] += 0.55f;
+            if (matrixDrops[i] * 10 > SCREEN_H + 50 && random(0, 100) > 92) {
+              matrixDrops[i] = 0;
+            }
+          }
+        } else if (currentTheme == 6) { // BOKEH
+          for (int i = 0; i < 18; i++) {
+            bokehOrbs[i].x += bokehOrbs[i].vx;
+            bokehOrbs[i].y += bokehOrbs[i].vy;
+            if (bokehOrbs[i].x < -15) bokehOrbs[i].x = SCREEN_W + 15;
+            if (bokehOrbs[i].x > SCREEN_W + 15) bokehOrbs[i].x = -15;
+            if (bokehOrbs[i].y < -15) bokehOrbs[i].y = SCREEN_H + 15;
+            if (bokehOrbs[i].y > SCREEN_H + 15) bokehOrbs[i].y = -15;
+          }
+        } else if (currentTheme == 7) { // RAIN
+          for (int i = 0; i < 60; i++) {
+            rainDrops[i].y += rainDrops[i].speed;
+            rainDrops[i].x -= rainDrops[i].speed * 0.25f;
+            if (rainDrops[i].y > SCREEN_H) {
+              rainDrops[i].y = -rainDrops[i].len;
+              rainDrops[i].x = random(0, SCREEN_W + 40);
+            }
+          }
+        } else if (currentTheme == 8) { // EMBERS
+          for (int i = 0; i < 40; i++) {
+            embers[i].y += embers[i].vy;
+            embers[i].x += sinf(animTime * 2.0f + embers[i].sway) * 0.6f;
+            if (embers[i].y < -5) {
+              embers[i].y = SCREEN_H + 5;
+              embers[i].x = random(0, SCREEN_W);
+            }
+          }
+        } else if (currentTheme == 9) { // GALAXY
+          for (int i = 0; i < 95; i++) {
+            galaxyStars[i].angle += galaxyStars[i].speed;
+          }
+        }
+      }
+
+      // ====================================================================
+      // RENDER ONE HALF-SCREEN PASS (yOffset = 0 or 120) FOR ZERO FLICKER
+      // ====================================================================
+      void renderFramePass(int yOffset, const char* hrStr, const char* minStr,
+                           const char* secStr, const char* ampmStr,
+                           const char* dayStr, const char* dateStr, bool blinkOn) {
+
+        // 1. DRAW ANIMATED MOVING BACKGROUND
+        switch (currentTheme) {
+          case 0: { // AURORA BOREALIS
+            spr.fillSprite(rgb565(4, 14, 28));
+            for (int i = 0; i < 35; i++) {
+              if (bgStars[i].y < 140)
+                spr.drawPixel(bgStars[i].x, bgStars[i].y - yOffset, TFT_WHITE);
+            }
+            for (int x = 0; x < SCREEN_W; x += 4) {
+              int y1 = 95 + (int)(sinf(x * 0.02f + animTime) * 22.0f);
+              int y2 = 125 + (int)(cosf(x * 0.025f - animTime * 0.8f) * 18.0f);
+              spr.drawFastVLine(x, y1 - yOffset, 45, rgb565(16, 185, 129));
+              spr.drawFastVLine(x + 2, y2 - yOffset, 35, rgb565(6, 182, 212));
+            }
+            break;
+          }
+
+          case 1: { // STARFIELD WARP
+            spr.fillSprite(rgb565(3, 7, 18));
+            int cx = SCREEN_W / 2, cy = SCREEN_H / 2;
+            for (int i = 0; i < 80; i++) {
+              float z = warpStars[i].z;
+              float pz = z + 16.0f;
+              int sx = cx + (int)((warpStars[i].x / z) * cx);
+              int sy = cy + (int)((warpStars[i].y / z) * cy);
+              int px = cx + (int)((warpStars[i].x / pz) * cx);
+              int py = cy + (int)((warpStars[i].y / pz) * cy);
+              uint8_t b = (uint8_t)constrain(255 - (int)(z * 0.75f), 50, 255);
+              spr.drawLine(px, py - yOffset, sx, sy - yOffset, rgb565(b / 2, b, 255));
+            }
+            break;
+          }
+
+          case 2: { // MATRIX RAIN
+            spr.fillSprite(rgb565(2, 12, 6));
+            spr.setTextSize(1);
+            for (int i = 0; i < 32; i++) {
+              int headY = (int)(matrixDrops[i] * 10);
+              for (int t = 0; t < 7; t++) {
+                int charY = headY - t * 10;
+                if (charY >= yOffset - 10 && charY <= yOffset + HALF_H) {
+                  uint16_t col = (t == 0) ? rgb565(200, 255, 200) : rgb565(0, 220 - t * 28, 60);
+                  spr.setTextColor(col);
+                  char glyph[2] = { (char)(48 + ((i + t + (int)(animTime * 5)) % 42)), 0 };
+                  spr.drawString(glyph, i * 10 + 2, charY - yOffset, 1);
+                }
+              }
+            }
+            break;
+          }
+
+          case 3: { // SYNTHWAVE 3D
+            spr.fillSprite(rgb565(22, 6, 48));
+            int horizon = 138;
+            spr.fillCircle(160, 112 - yOffset, 46, rgb565(249, 115, 22));
+            spr.fillCircle(160, 102 - yOffset, 38, rgb565(250, 204, 21));
+            if (yOffset + HALF_H > horizon) {
+              int startY = max(horizon, yOffset);
+              spr.fillRect(0, startY - yOffset, SCREEN_W, (yOffset + HALF_H) - startY, rgb565(15, 4, 34));
+            }
+            uint16_t gridCol = rgb565(232, 121, 249);
+            for (int i = -7; i <= 7; i++) {
+              spr.drawLine(160 + i * 14, horizon - yOffset, 160 + i * 52, SCREEN_H - yOffset, gridCol);
+            }
+            int scroll = ((int)(animTime * 25.0f)) % 16;
+            for (int gy = horizon + scroll; gy < SCREEN_H; gy += 16) {
+              spr.drawFastHLine(0, gy - yOffset, SCREEN_W, gridCol);
+            }
+            break;
+          }
+
+          case 4: { // LAVA PLASMA
+            spr.fillSprite(rgb565(30, 12, 48));
+            for (int y = yOffset; y < yOffset + HALF_H; y += 6) {
+              for (int x = 0; x < SCREEN_W; x += 8) {
+                float v = sinf(x * 0.025f + animTime) + cosf(y * 0.03f - animTime * 0.8f);
+                uint8_t r = (uint8_t)(127 + 120 * sinf(v));
+                uint8_t b = (uint8_t)(127 + 120 * cosf(v));
+                spr.fillRect(x, y - yOffset, 8, 6, rgb565(r, 45, b));
+              }
+            }
+            break;
+          }
+
+          case 5: { // OCEAN WAVES
+            spr.fillSprite(rgb565(4, 32, 46));
+            for (int x = 0; x < SCREEN_W; x += 4) {
+              int w1 = 115 + (int)(sinf(x * 0.025f + animTime * 1.2f) * 14.0f);
+              int w2 = 155 + (int)(sinf(x * 0.03f - animTime * 1.6f) * 12.0f);
+              spr.drawFastVLine(x, w1 - yOffset, SCREEN_H - w1, rgb565(14, 116, 144));
+              spr.drawFastVLine(x, w2 - yOffset, SCREEN_H - w2, rgb565(6, 182, 212));
+            }
+            break;
+          }
+
+          case 6: { // FIREFLY BOKEH
+            spr.fillSprite(rgb565(4, 28, 22));
+            for (int i = 0; i < 18; i++) {
+              spr.fillCircle((int)bokehOrbs[i].x, (int)bokehOrbs[i].y - yOffset,
+                             (int)bokehOrbs[i].r, bokehOrbs[i].color);
+            }
+            break;
+          }
+
+          case 7: { // CYBERPUNK RAIN
+            spr.fillSprite(rgb565(10, 12, 28));
+            for (int i = 0; i < 60; i++) {
+              int x0 = (int)rainDrops[i].x;
+              int y0 = (int)rainDrops[i].y;
+              spr.drawLine(x0, y0 - yOffset, x0 - 3, y0 + (int)rainDrops[i].len - yOffset, rainDrops[i].color);
+            }
+            break;
+          }
+
+          case 8: { // FIRE EMBERS
+            spr.fillSprite(rgb565(38, 10, 4));
+            for (int i = 0; i < 40; i++) {
+              spr.fillCircle((int)embers[i].x, (int)embers[i].y - yOffset,
+                             (int)embers[i].r, rgb565(251, 146, 60));
+            }
+            break;
+          }
+
+          case 9: { // SPIRAL GALAXY
+            spr.fillSprite(rgb565(6, 4, 20));
+            int cx = SCREEN_W / 2, cy = SCREEN_H / 2;
+            for (int i = 0; i < 95; i++) {
+              int sx = cx + (int)(cosf(galaxyStars[i].angle) * galaxyStars[i].dist);
+              int sy = cy + (int)(sinf(galaxyStars[i].angle) * (galaxyStars[i].dist * 0.65f));
+              spr.fillCircle(sx, sy - yOffset, 1, galaxyStars[i].color);
+            }
+            break;
+          }
+
+          case 10: { // NEON PULSE WAVES
+            spr.fillSprite(rgb565(4, 13, 26));
+            for (int w = 0; w < 3; w++) {
+              uint16_t c = (w == 0) ? rgb565(45, 212, 191) : rgb565(56, 189, 248);
+              int prevX = 0, prevY = 120;
+              for (int x = 0; x <= SCREEN_W; x += 6) {
+                int y = 120 + (int)(sinf(x * 0.03f + animTime * (1.5f + w * 0.4f) + w) * (24 + w * 7));
+                if (x > 0) spr.drawLine(prevX, prevY - yOffset, x, y - yOffset, c);
+                prevX = x; prevY = y;
+              }
+            }
+            break;
+          }
+
+          case 11:
+          default: { // NIGHT OLED (PURE BLACK)
+            spr.fillSprite(TFT_BLACK);
+            for (int i = 0; i < 35; i++) {
+              if (sinf(animTime * 2.0f + bgStars[i].phase) > 0.0f) {
+                spr.drawPixel(bgStars[i].x, bgStars[i].y - yOffset, rgb565(130, 130, 140));
+              }
+            }
+            break;
+          }
+        }
+
+        // 2. TOP STATUS BAR (Wi-Fi / NTP Status & Background Name Pill)
+        uint16_t pillBg = rgb565(15, 23, 42);
+        uint16_t pillBorder = rgb565(71, 85, 105);
+
+        spr.fillRoundRect(6, 6 - yOffset, 86, 18, 9, pillBg);
+        spr.drawRoundRect(6, 6 - yOffset, 86, 18, 9, pillBorder);
+        spr.fillCircle(15, 15 - yOffset, 3, wifiConnected ? rgb565(52, 211, 153) : rgb565(250, 204, 21));
+        spr.setTextDatum(ML_DATUM);
+        spr.setTextColor(TFT_WHITE);
+        spr.drawString(wifiConnected ? "NTP SYNC" : "AP SETUP", 23, 15 - yOffset, 1);
+
+        spr.fillRoundRect(236, 6 - yOffset, 78, 18, 9, pillBg);
+        spr.drawRoundRect(236, 6 - yOffset, 78, 18, 9, pillBorder);
+        spr.setTextDatum(MC_DATUM);
+        spr.setTextColor(rgb565(103, 232, 249));
+        spr.drawString(themeNames[currentTheme], 275, 15 - yOffset, 1);
+
+        // 3. CENTER CLOCK CARD (x=20..300, y=44..150, center=(160, 97))
+        spr.fillRoundRect(20, 44 - yOffset, 280, 106, 16, rgb565(10, 15, 28));
+        spr.drawRoundRect(20, 44 - yOffset, 280, 106, 16, rgb565(51, 65, 85));
+
+        if (bootGreetingActive) {
+          // TYPEWRITER POWER-ON GREETING IN PLACE OF CLOCK NUMBERS (5 SECONDS)
+          unsigned long elapsed = millis() - bootGreetingStartMs;
+          int len1 = strlen(bootLine1Full);
+          int len2 = strlen(bootLine2Full);
+          int totalChars = len1 + len2;
+          int typedChars = min(totalChars, (int)(elapsed / 75));
+
+          char line1Buf[32] = {0};
+          char line2Buf[32] = {0};
+
+          int c1 = min(len1, typedChars);
+          strncpy(line1Buf, bootLine1Full, c1);
+          line1Buf[c1] = 0;
+
+          int c2 = max(0, typedChars - len1);
+          if (c2 > len2) c2 = len2;
+          strncpy(line2Buf, bootLine2Full, c2);
+          line2Buf[c2] = 0;
+
+          spr.setTextDatum(MC_DATUM);
+          spr.setTextColor(TFT_WHITE);
+          spr.drawString(line1Buf, 160, 80 - yOffset, 4);
+
+          spr.setTextColor(rgb565(103, 232, 249));
+          spr.drawString(line2Buf, 160, 114 - yOffset, 4);
+
+          // Blinking Typewriter Cursor
+          if (((millis() / 350) % 2) == 0) {
+            if (typedChars < len1) {
+              int w1 = spr.textWidth(line1Buf, 4);
+              spr.fillRect(160 + (w1 / 2) + 3, 69 - yOffset, 7, 20, rgb565(34, 211, 238));
+            } else {
+              int w2 = spr.textWidth(line2Buf, 4);
+              spr.fillRect(160 + (w2 / 2) + 3, 103 - yOffset, 7, 20, rgb565(34, 211, 238));
+            }
+          }
+        } else {
+          // CENTERED CLOCK DIGITS INSIDE THE 280x106 CARD
+          spr.setTextDatum(MC_DATUM);
+          spr.setTextColor(TFT_WHITE);
+          spr.drawString(hrStr, 96, 97 - yOffset, 7);
+
+          // Blinking Colon centered at x=142
+          if (blinkOn) {
+            spr.fillCircle(142, 85 - yOffset, 3, rgb565(103, 232, 249));
+            spr.fillCircle(142, 109 - yOffset, 3, rgb565(103, 232, 249));
+          }
+
+          spr.setTextColor(TFT_WHITE);
+          spr.drawString(minStr, 188, 97 - yOffset, 7);
+
+          // AM/PM & Seconds Stack centered vertically on the right of minutes
+          spr.setTextDatum(MC_DATUM);
+          if (!is24Hour) {
+            spr.setTextColor(rgb565(253, 224, 71));
+            spr.drawString(ampmStr, 250, 77 - yOffset, 2);
+            spr.setTextColor(rgb565(203, 213, 225));
+            spr.drawString(secStr, 250, 108 - yOffset, 4);
+          } else {
+            spr.setTextColor(rgb565(203, 213, 225));
+            spr.drawString(secStr, 250, 97 - yOffset, 4);
+          }
+        }
+
+        // Date & Day Pill
+        spr.fillRoundRect(58, 156 - yOffset, 204, 24, 12, pillBg);
+        spr.drawRoundRect(58, 156 - yOffset, 204, 24, 12, pillBorder);
+        spr.setTextDatum(MC_DATUM);
+        char fullDateLine[32];
+        snprintf(fullDateLine, sizeof(fullDateLine), "%s  |  %s", dayStr, dateStr);
+        spr.setTextColor(rgb565(103, 232, 249));
+        spr.drawString(fullDateLine, 160, 168 - yOffset, 2);
+
+        // 4. BOTTOM TOUCH BUTTONS (BG, 12H/24H, BRIGHTNESS)
+        char bgBtnText[16];
+        snprintf(bgBtnText, sizeof(bgBtnText), "BG %d/%d", currentTheme + 1, NUM_THEMES);
+
+        // Button 1: Background
+        spr.fillRoundRect(6, 198 - yOffset, 98, 34, 8, pillBg);
+        spr.drawRoundRect(6, 198 - yOffset, 98, 34, 8, rgb565(34, 211, 238));
+        spr.setTextColor(TFT_WHITE);
+        spr.drawString(bgBtnText, 55, 215 - yOffset, 2);
+
+        // Button 2: 12H / 24H
+        spr.fillRoundRect(111, 198 - yOffset, 98, 34, 8, pillBg);
+        spr.drawRoundRect(111, 198 - yOffset, 98, 34, 8, rgb565(251, 191, 36));
+        spr.drawString(is24Hour ? "24H" : "12H", 160, 215 - yOffset, 2);
+
+        // Button 3: Brightness
+        spr.fillRoundRect(216, 198 - yOffset, 98, 34, 8, pillBg);
+        spr.drawRoundRect(216, 198 - yOffset, 98, 34, 8, rgb565(250, 204, 21));
+        spr.drawString(brightnessLabels[brightnessIndex], 265, 215 - yOffset, 2);
+      }
+
+      // ====================================================================
+      // TOUCHSCREEN INPUT HANDLER
+      // ====================================================================
+      void handleTouch() {
+        if (!ts.tirqTouched() || !ts.touched()) return;
+        if (millis() - lastTouchMs < 260) return; // Debounce
+        lastTouchMs = millis();
+
+        TS_Point p = ts.getPoint();
+        int tx = map(p.x, 220, 3750, 0, SCREEN_W);
+        int ty = map(p.y, 260, 3800, 0, SCREEN_H);
+        tx = constrain(tx, 0, SCREEN_W - 1);
+        ty = constrain(ty, 0, SCREEN_H - 1);
+
+        if (ty >= 190) {
+          if (tx < 108) {
+            currentTheme = (currentTheme + 1) % NUM_THEMES;
+            prefs.putInt("theme", currentTheme);
+          } else if (tx < 213) {
+            is24Hour = !is24Hour;
+            prefs.putBool("is24h", is24Hour);
+          } else {
+            brightnessIndex = (brightnessIndex + 1) % 4;
+            prefs.putInt("bright", brightnessIndex);
+            applyBacklight();
+          }
+        } else if (ty >= 40 && ty <= 185) {
+          if (bootGreetingActive) {
+            // Tap greeting to reveal clock immediately
+            bootGreetingActive = false;
+          } else {
+            // Tap clock area to cycle moving background
+            currentTheme = (currentTheme + 1) % NUM_THEMES;
+            prefs.putInt("theme", currentTheme);
+          }
+        }
+      }
+
+      // ====================================================================
+      // WEB PORTAL FOR WI-FI & TIMEZONE CONFIGURATION
+      // ====================================================================
+      void handleWebRoot() {
+        String html = "";
+        html += "CYD Smart Clock Setup";
+        html += "";
+        html += "
+
+
+ESP32 CYD Smart Clock
+
+Configure Wi-Fi & Timezone (UTC Offset in hours, e.g. 3 for Riyadh):
+
+";
+html += "
+
+";
+server.send(200, "text/html", html);
+}
+
+      void handleWebSave() {
+        if (server.hasArg("ssid")) prefs.putString("ssid", server.arg("ssid"));
+        if (server.hasArg("pass")) prefs.putString("pass", server.arg("pass"));
+        if (server.hasArg("tz"))   prefs.putLong("tz", server.arg("tz").toInt() * 3600);
+        server.send(200, "text/html", "
+
+
+Saved! Rebooting ESP32 CYD...
+
+");
+delay(1200);
+ESP.restart();
+}
+
+      void setupWiFiAndTime() {
+        if (wifiSSID.length() > 0) {
+          WiFi.mode(WIFI_STA);
+          WiFi.begin(wifiSSID.c_str(), wifiPass.c_str());
+          unsigned long startAttempt = millis();
+          while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 8000) {
+            delay(200);
+          }
+          if (WiFi.status() == WL_CONNECTED) {
+            wifiConnected = true;
+            configTime(gmtOffsetSec, 0, "pool.ntp.org", "time.nist.gov");
+          }
+        }
+
+        if (!wifiConnected) {
+          WiFi.mode(WIFI_AP);
+          WiFi.softAP("CYD-Smart-Clock");
+          apModeActive = true;
+        }
+
+        server.on("/", handleWebRoot);
+        server.on("/save", HTTP_POST, handleWebSave);
+        server.begin();
+      }
+
+      // ====================================================================
+      // SETUP & MAIN LOOP
+      // ====================================================================
+      void setup() {
+        Serial.begin(115200);
+        bootMillis = millis();
+        bootGreetingStartMs = bootMillis;
+        bootGreetingActive = true;
+
+        prefs.begin("cyd-clock", false);
+        currentTheme    = prefs.getInt("theme", 0) % NUM_THEMES;
+        is24Hour        = prefs.getBool("is24h", false);
+        brightnessIndex = prefs.getInt("bright", 0) % 4;
+        wifiSSID        = prefs.getString("ssid", "");
+        wifiPass        = prefs.getString("pass", "");
+        gmtOffsetSec    = prefs.getLong("tz", 3 * 3600);
+
+        #if ESP_ARDUINO_VERSION_MAJOR >= 3
+          ledcAttach(TFT_BL_PIN, 5000, 8);
+        #else
+          ledcSetup(0, 5000, 8);
+          ledcAttachPin(TFT_BL_PIN, 0);
+        #endif
+        applyBacklight();
+
+        tft.init();
+        tft.setRotation(1);
+        tft.fillScreen(TFT_BLACK);
+        spr.setColorDepth(16);
+        spr.createSprite(SCREEN_W, HALF_H);
+
+        touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+        ts.begin(touchSPI);
+        ts.setRotation(1);
+
+        initSceneParticles();
+        setupWiFiAndTime();
+      }
+
+      void loop() {
+        server.handleClient();
+        handleTouch();
+        updateParticles();
+
+        // Automatically end the 5-second power-on greeting
+        if (bootGreetingActive && (millis() - bootGreetingStartMs >= BOOT_GREETING_DURATION_MS)) {
+          bootGreetingActive = false;
+        }
+
+        struct tm timeinfo;
+        if (!getLocalTime(&timeinfo, 5)) {
+          time_t nowSec = fallbackEpoch + ((millis() - bootMillis) / 1000) + gmtOffsetSec;
+          gmtime_r(&nowSec, &timeinfo);
+        }
+
+        int rawHour = timeinfo.tm_hour;
+        const char* ampmStr = (rawHour >= 12) ? "PM" : "AM";
+        int dispHour = rawHour;
+        if (!is24Hour) {
+          dispHour = rawHour % 12;
+          if (dispHour == 0) dispHour = 12;
+        }
+
+        char hrStr[4], minStr[4], secStr[4], dateStr[20];
+        snprintf(hrStr, sizeof(hrStr), "%02d", dispHour);
+        snprintf(minStr, sizeof(minStr), "%02d", timeinfo.tm_min);
+        snprintf(secStr, sizeof(secStr), "%02d", timeinfo.tm_sec);
+
+        const char* days[7]    = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+        const char* months[12] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                   "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
+        snprintf(dateStr, sizeof(dateStr), "%s %02d, %d",
+                 months[timeinfo.tm_mon], timeinfo.tm_mday, timeinfo.tm_year + 1900);
+
+        bool blinkOn = ((millis() / 500) % 2) == 0;
+
+        renderFramePass(0, hrStr, minStr, secStr, ampmStr, days[timeinfo.tm_wday], dateStr, blinkOn);
+        spr.pushSprite(0, 0);
+
+        renderFramePass(HALF_H, hrStr, minStr, secStr, ampmStr, days[timeinfo.tm_wday], dateStr, blinkOn);
+        spr.pushSprite(0, HALF_H);
+      }
+      """)'
+
+  - name: Set up Python & PlatformIO
+    uses: actions/setup-python@v5
+    with:
+      python-version: '3.11'
+
+  - name: Install PlatformIO & Compile Firmware
+    run: |
+      pip install -U platformio esptool
+      pio run
+
+  - name: Merge Full Flashable Binary (0x0000)
+    run: |
+      mkdir -p release_bins
+      cp .pio/build/esp32_cyd/firmware.bin release_bins/CYD-Smart-Clock-App-0x10000.bin
+
+      BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name "boot_app0.bin" | head -n 1)
+
+      esptool.py --chip esp32 merge_bin \
+        -o release_bins/CYD-Smart-Clock-FULL-0x0.bin \
+        --flash_mode dio \
+        --flash_freq 40m \
+        --flash_size 4MB \
+        0x1000 .pio/build/esp32_cyd/bootloader.bin \
+        0x8000 .pio/build/esp32_cyd/partitions.bin \
+        0xe000 "$BOOT_APP0" \
+        0x10000 .pio/build/esp32_cyd/firmware.bin
+
+  - name: Upload Downloadable Firmware Artifacts
+    uses: actions/upload-artifact@v4
+    with:
+      name: ESP32-CYD-Smart-Clock-Firmware
+      path: release_bins/*.bin
+
+  - name: Publish GitHub Release with Flashable Binaries
+    uses: softprops/action-gh-release@v2
+    with:
+      tag_name: v1.0.${{ github.run_number }}
+      name: ESP32 CYD Smart Clock v1.0.${{ github.run_number }}
+      body: |
+        ### Ready-to-Flash ESP32-2432S028R (CYD) Firmware
+        - **`CYD-Smart-Clock-FULL-0x0.bin`**: Flash at offset `0x0` using [ESP Web Tool](https://espressif.github.io/esptool-js/) or `esptool.py write_flash 0x0 CYD-Smart-Clock-FULL-0x0.bin`.
+        - **First-Time Wi-Fi & Timezone Setup**: Connect your phone/PC to the Wi-Fi hotspot **`CYD-Smart-Clock`** and open `http://192.168.4.1` in your browser.
+      files: release_bins/*.bin
